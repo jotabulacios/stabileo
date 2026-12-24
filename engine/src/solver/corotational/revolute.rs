@@ -168,19 +168,25 @@ impl Condensation {
     /// Projected tangent, made symmetric. `slave_moments` are the moments (internal less
     /// applied) on the slaves: the axis turns with the master, and the second variation of the
     /// slave's rotation, ½·δφ·δθ_m × a, does work on them.
-    fn tangent(&self, k: &[f64], n_total: usize, joints: &[Joint], axes: &[[f64; 3]], slave_moments: &[[f64; 3]]) -> Vec<f64> {
+    fn tangent(&self, entries: &[(usize, usize, f64)], joints: &[Joint], axes: &[[f64; 3]], slave_moments: &[[f64; 3]]) -> CscMatrix {
         let n = self.n;
-        let mut out = vec![0.0; n * n];
-        for (i, row_i) in self.rows.iter().enumerate() {
-            for (j, row_j) in self.rows.iter().enumerate() {
-                let value = 0.5 * (k[i * n_total + j] + k[j * n_total + i]);
-                if value == 0.0 {
-                    continue;
-                }
-                for &(p, a) in row_i {
-                    for &(q, b) in row_j {
-                        out[p * n + q] += a * value * b;
-                    }
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut cols = Vec::with_capacity(entries.len());
+        let mut values = Vec::with_capacity(entries.len());
+        let mut add = |row, col, value| {
+            rows.push(row);
+            cols.push(col);
+            values.push(value);
+        };
+        // Assembly emits both directions. CSC folds them into one triangle:
+        // symmetrize AFTER projection, since distinct full DOFs can coincide
+        // on the reduced diagonal. Keep K_fr out of this symmetric block.
+        for &(i, j, value) in entries {
+            if j >= self.rows.len() { continue; }
+            for &(p, a) in &self.rows[i] {
+                for &(q, b) in &self.rows[j] {
+                    let v = a * value * b;
+                    add(p, q, if p == q { v } else { 0.5 * v });
                 }
             }
         }
@@ -189,11 +195,10 @@ impl Condensation {
             let coupling = cross(*axis, *moment);
             for k in 0..3 {
                 let spin = self.rows[joint.master[3 + k]][0].0;
-                out[turn * n + spin] += 0.5 * coupling[k];
-                out[spin * n + turn] += 0.5 * coupling[k];
+                add(turn, spin, 0.5 * coupling[k]);
             }
         }
-        out
+        CscMatrix::from_triplets(n, &rows, &cols, &values)
     }
 }
 
@@ -221,11 +226,24 @@ fn balanced(full: &[f64], joints: &[Joint], balls: &[Ball], axes: &[[f64; 3]]) -
 }
 
 /// A mechanism, or a state that is not a stable equilibrium, has no answer to report.
-fn refuse_unstable(k: &[f64], n: usize, state: &str) -> Result<(), String> {
-    let scale: Vec<f64> = (0..n).map(|i| k[i * n + i]).collect();
+fn refuse_unstable(mut k: CscMatrix, cache: &mut Option<SparseSymbolicCache>, state: &str) -> Result<(), String> {
+    let scale = k.diagonal();
     let stable = scale.iter().all(|d| d.is_finite() && *d > 0.0) && {
-        let mut l: Vec<f64> = (0..n * n).map(|p| k[p] / (scale[p / n] * scale[p % n]).sqrt()).collect();
-        cholesky_decompose(&mut l, n) && (0..n).all(|i| l[i * n + i].powi(2) > MIN_PIVOT)
+        for j in 0..k.n {
+            for p in k.col_ptr[j]..k.col_ptr[j + 1] {
+                k.values[p] /= scale[k.row_idx[p]].sqrt() * scale[j].sqrt();
+            }
+        }
+        if k.n < SPARSE_THRESHOLD {
+            let mut l = k.to_dense_symmetric();
+            cholesky_decompose(&mut l, k.n) && (0..k.n).all(|i| l[i * k.n + i].powi(2) > MIN_PIVOT)
+        } else {
+            // No LU fallback for acceptance. A solvable indefinite system
+            // still fails the positive stiffness check at a converged state.
+            crate::solver::sparse_tangent::cached_numeric(cache, &k).is_some_and(|l| {
+                (0..k.n).all(|i| l.l_values[l.symbolic.l_col_ptr[i]].powi(2) > MIN_PIVOT)
+            })
+        }
     };
     if stable {
         Ok(())
@@ -342,7 +360,7 @@ fn checked_joints(
 ///   stabilises is refused too, and so is a straight pipe between two balls, which spins freely;
 /// - an increment that does not converge within `max_iter` iterations.
 ///
-/// The tangent is dense, so the cost grows with the cube of the number of DOFs.
+/// Large systems use a sparse projected tangent and reuse its symbolic factorization.
 pub fn solve_corotational_3d_revolute(
     input: &SolverInput3D,
     joints: &[RevoluteJoint3D],
@@ -409,12 +427,16 @@ pub fn solve_corotational_3d_revolute(
         .collect();
 
     let assembled = |u: &[f64], force: f64, tangent: f64| {
-        let (mut f_int, mut k) = (vec![0.0; n], vec![0.0; n * n]);
+        let mut f_int = vec![0.0; n];
+        let mut k = Vec::new();
+        let mut add = |i, j, v| {
+            if i < nf && v != 0.0 { k.push((i, j, v)); }
+        };
         assemble_corotational_3d_impl_with_magnitude(
-            input, &dof_num, u, &mut f_int, &mut |i, j, v, _| k[i * n + j] += v,
+            input, &dof_num, u, &mut f_int, &mut |i, j, v, _| add(i, j, v),
             left_hand, ThermalFactors { force, tangent }, |_, _| {},
         );
-        add_spring_contributions_3d(input, &dof_num, u, &mut f_int, &mut |i, j, v| k[i * n + j] += v);
+        add_spring_contributions_3d(input, &dof_num, u, &mut f_int, &mut add);
         (f_int, k)
     };
     let slave_moments = |f_int: &[f64], f_ext: &[f64]| -> Vec<[f64; 3]> {
@@ -425,6 +447,7 @@ pub fn solve_corotational_3d_revolute(
     let mut turns = vec![0.0; ties.len()];
     let mut iterations = 0;
     let mut conditioning = None;
+    let mut cache = None;
     let mut u_converged = u.clone();
     let mut naturals = member_deformations_3d(input, &dof_num, &u, left_hand);
     let mut converged_factor = 0.0;
@@ -433,8 +456,8 @@ pub fn solve_corotational_3d_revolute(
     {
         let axes: Vec<_> = ties.iter().map(|t| t.axis).collect();
         let condensed = Condensation::new(&ties, &balls, &axes, nf);
-        let k = condensed.tangent(&assembled(&u, 0.0, 0.0).1, n, &ties, &axes, &vec![[0.0; 3]; ties.len()]);
-        refuse_unstable(&k, condensed.n, "in the undeformed model")?;
+        let k = condensed.tangent(&assembled(&u, 0.0, 0.0).1, &ties, &axes, &vec![[0.0; 3]; ties.len()]);
+        refuse_unstable(k, &mut cache, "in the undeformed model")?;
     }
 
     for increment in 1..=n_increments {
@@ -464,8 +487,8 @@ pub fn solve_corotational_3d_revolute(
             let condensed = Condensation::new(&ties, &balls, &axes, nf);
             if error < tolerance {
                 let k = if predictor { assembled(&u, load_factor, load_factor).1 } else { k };
-                let k = condensed.tangent(&k, n, &ties, &axes, &slave_moments(&f_int, &f_ext));
-                refuse_unstable(&k, condensed.n, &format!("at load factor {load_factor}"))?;
+                let k = condensed.tangent(&k, &ties, &axes, &slave_moments(&f_int, &f_ext));
+                refuse_unstable(k, &mut cache, &format!("at load factor {load_factor}"))?;
                 joint_forces = residual.iter().map(|r| -r).collect();
                 converged = true;
                 break;
@@ -474,10 +497,18 @@ pub fn solve_corotational_3d_revolute(
             let mut r_f = residual[..nf].to_vec();
             if let Some(to) = &supports_to {
                 let step: Vec<f64> = to.iter().zip(&u[nf..]).map(|(to, at)| to - at).collect();
-                prescribed_motion::subtract_support_step(&mut r_f, &step, &k, (&[], &[], &[]));
+                // Use the original free-to-restrained block before eliminating joints.
+                for &(i, j, value) in &k {
+                    if j >= nf { r_f[i] -= value * step[j - nf]; }
+                }
             }
-            let k = condensed.tangent(&k, n, &ties, &axes, &slave_moments(&f_int, &f_ext));
-            let step = solve_free_dofs(&k, &condensed.vector(&r_f), condensed.n, &mut conditioning)?;
+            let k = condensed.tangent(&k, &ties, &axes, &slave_moments(&f_int, &f_ext));
+            let rhs = condensed.vector(&r_f);
+            let step = if k.n < SPARSE_THRESHOLD {
+                solve_free_dofs(&k.to_dense_symmetric(), &rhs, k.n, &mut conditioning)?
+            } else {
+                solve_tangent_sparse_diagnosed(&k, &rhs, &mut cache, &mut conditioning)?
+            };
             if step.iter().any(|v| !v.is_finite()) {
                 break;
             }

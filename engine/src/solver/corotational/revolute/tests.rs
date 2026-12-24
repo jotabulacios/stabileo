@@ -306,3 +306,36 @@ fn what_is_not_solved_is_refused_by_name() {
 }
 
 mod mixed;
+
+#[test]
+fn a_long_jointed_line_transmits_the_prescribed_axial_extension() {
+    // The global extension is shared equally by the two identical halves.
+    // Tension keeps the long, slender frame stable. The hinge cannot carry
+    // any bending moment under this load.
+    for n in [2, 599] {
+        let d = 0.04;
+        let m = model(&[[0.; 3], [50., 0., 0.]], &[[50., 0., 0.], [100., 0., 0.]],
+            n, 2. * I, (FIXED, [d, 0., 0.]), |_, _| json!([]));
+        let r = solve_corotational_3d_revolute(&m.input, &[m.joint([0., 1., 0.])], 60, 1e-7, 2).unwrap();
+        near(motion(&r, m.master).0, [0.5 * d, 0., 0.], 1e-9);
+        near(motion(&r, m.master + 1).0, [0.5 * d, 0., 0.], 1e-9);
+        near(r.joints[0].force, [-E * 1000. * A * d / 100., 0., 0.], 1e-5);
+        near(r.joints[0].moment, [0.; 3], 1e-8);
+    }
+}
+
+#[test]
+fn sparse_stability_gate_rejects_a_soft_pivot_and_an_indefinite_block() {
+    let n = SPARSE_THRESHOLD + 1;
+    let mut rows: Vec<_> = (0..n).collect();
+    let mut cols = rows.clone();
+    rows.push(n - 1);
+    cols.push(0);
+    let mut cache = None;
+    for (coupling, stable) in [(0.5, true), (1. - 1e-14, false), (1., false), (1.1, false), (0.2, true)] {
+        let mut values = vec![1.; n];
+        values.push(coupling);
+        let k = CscMatrix::from_triplets(n, &rows, &cols, &values);
+        assert_eq!(refuse_unstable(k, &mut cache, "test").is_ok(), stable);
+    }
+}
