@@ -1782,17 +1782,21 @@ pub fn solve_corotational_3d(
     let metric = super::convergence::EquilibriumMetric::for_3d(input, &dof_num, cs.as_ref())?;
     let ns = cs.as_ref().map_or(nf, |c| c.n_free_indep);
 
-    // Reference load vector from linear assembly
-    let (asm, support_magnitude) = assembly::physical_stiffness(|| assembly::assemble_3d_with_magnitude(input, &dof_num));
+    // Only the free block is needed for the initial rank check. In particular
+    // do not retain a dense n_total² matrix throughout sparse Newton solves.
     let rank = super::stability::OperatorRank::for_3d(input, &dof_num, cs.as_ref());
-    rank.check_rounding(&super::stability::dense_free_block(&asm.k, &dof_num), None, support_magnitude.as_ref())?;
+    let inclined = if n >= SPARSE_THRESHOLD {
+        let stiff = assembly::physical_stiffness(|| assembly::assemble_stiffness_sparse_3d(input, &dof_num, false));
+        rank.check_rounding(&stiff.k_ff, None, stiff.support_magnitude.as_ref())?;
+        stiff.inclined_transforms
+    } else {
+        let stiff = assembly::physical_stiffness(|| assembly::assemble_stiffness_3d(input, &dof_num));
+        rank.check_rounding(&super::stability::dense_free_block(&stiff.k, &dof_num), None, stiff.support_magnitude.as_ref())?;
+        stiff.inclined_transforms
+    };
     let thermal_strains = uniform_thermal_strains_3d(input);
     let has_thermal = thermal_strains.values().any(|s| *s != 0.0);
-    let f_total = if has_thermal {
-        assembly::assemble_load_vector_3d_dense(input, &external_loads_3d(input), &dof_num, &asm.inclined_transforms)
-    } else {
-        asm.f.clone()
-    };
+    let f_total = assembly::assemble_load_vector_3d_dense(input, &external_loads_3d(input), &dof_num, &inclined);
     // Force scale of the temperature, EA·α·ΔT over the heated members: the
     // convergence reference where no other load gives one.
     let thermal_force = if has_thermal {
@@ -1834,10 +1838,10 @@ pub fn solve_corotational_3d(
 
             let mut f_int = vec![0.0; n];
             let sparse_tangent = ns >= SPARSE_THRESHOLD;
-            let u_geom = assembly::to_global(&u_full, n, &asm.inclined_transforms);
+            let u_geom = assembly::to_global(&u_full, n, &inclined);
             let mut current_frames = std::collections::BTreeMap::new();
             let mut assemble_at = |tangent_factor: f64, internal: &mut [f64]| ActiveStiffness::assemble(
-                &dof_num, sparse_tangent, &asm.inclined_transforms, internal,
+                &dof_num, sparse_tangent, &inclined, internal,
                 |internal, mut scatter| {
                     assemble_corotational_3d_impl_with_magnitude(
                         input, &dof_num, &u_geom, internal, &mut scatter, left_hand,
@@ -1996,7 +2000,7 @@ pub fn solve_corotational_3d(
     } else {
         input
     };
-    let mut results = build_final_results_3d(at_state, &dof_num, &u_full, left_hand, &cs, pre_solve_diags, &asm.inclined_transforms)?;
+    let mut results = build_final_results_3d(at_state, &dof_num, &u_full, left_hand, &cs, pre_solve_diags, &inclined)?;
     crate::known_issues::attach(&mut results.structured_diagnostics, conditioning.into_iter().collect());
     crate::known_issues::attach(&mut results.structured_diagnostics, crate::known_issues::for_3d(input, crate::known_issues::Analysis::Corotational));
     if deformations.iter().any(|d| d.natural > crate::known_issues::NL3_NATURAL_ROTATION) {

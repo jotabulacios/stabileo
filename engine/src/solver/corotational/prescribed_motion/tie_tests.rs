@@ -334,3 +334,23 @@ fn unsupported_ties_are_refused_only_next_to_a_moving_support() {
         assert!(solve(&model(0.0, None, constraints)).unwrap().converged);
     }
 }
+
+/// Exercise the sparse reference assembly with imposed and thermal travel,
+/// and compare against both bar statics and the same two bars on a dense mesh.
+#[test]
+fn sparse_reference_retains_tied_axial_equilibrium() {
+    for n in [1, 16, 64] {
+        let (la, lb, dt, delta) = (3., 5., 60., 0.004);
+        let load: Vec<_> = (1..=n).map(|id| heat(id, dt)).collect();
+        let input = pipes((la, lb), n, anchors(n, [0.;3], [delta,0.,0.]),
+            json!(load), json!([tie(n + 1, n + 2, &[0,1,2])]));
+        let r = solved(&input, 4, false);
+        let strain = (delta - ALPHA * dt * la) / (la + lb);
+        let force = E * 1000. * A * strain;
+        close("left reaction", reaction(&r, 1).0[0], -force, 1e-5);
+        close("right reaction", reaction(&r, 2 * n + 2).0[0], force, 1e-5);
+        for id in [n + 1, n + 2] {
+            close("joint extension", at(&r, id)[0], la * (strain + ALPHA * dt), 1e-10);
+        }
+    }
+}
