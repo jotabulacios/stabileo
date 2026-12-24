@@ -2323,15 +2323,17 @@ fn cases_3d() -> Vec<Case3> {
     {
         let (delta, l6, p, a) = (-0.01, 6.0f64, 5.0, 3.0);
         let r = 3.0 * EI3 * delta / l6.powi(3) + p * a * a * (3.0 * l6 - a) / (2.0 * l6.powi(3));
+        // Allow axial travel in both models. Fixing X develops membrane
+        // tension as the chord turns, invalidating the beam reaction above.
         let mk = |settle: bool, equiv: bool| {
             let mut m = beam3(6, l6, 1);
             m.sup(1, FIXED);
             m.nodal(4, [0.0, 0.0, -p, 0.0, 0.0, 0.0]);
             if equiv {
-                m.sup(7, [true, true, false, false, false, false]);
+                m.sup(7, [false, true, false, false, false, false]);
                 m.nodal(7, [0.0, 0.0, r, 0.0, 0.0, 0.0]);
             } else {
-                m.sup(7, [true, true, true, false, false, false]);
+                m.sup(7, [false, true, true, false, false, false]);
                 if settle {
                     m.sup_mut(7).dz = Some(delta);
                 }

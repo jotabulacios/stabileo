@@ -36,6 +36,24 @@ fn equilibrium_summary_2d_cantilever() {
 }
 
 #[test]
+fn equilibrium_summary_2d_guided_spring() {
+    let mut input = make_input(
+        vec![(1, 0.0, 0.0), (2, 3.0, 0.0)],
+        vec![(1, 200e3, 0.3)],
+        vec![(1, 0.01, 1e-4)],
+        vec![(1, "frame", 1, 2, 1, 1, false, false)],
+        vec![(1, 1, "guidedZ")],
+        vec![SolverLoad::Nodal(SolverNodalLoad { node_id: 2, fx: 0., fz: -10., my: 0. })],
+    );
+    input.supports.values_mut().next().unwrap().ky = Some(50_000.);
+    let result = solve_2d(&input).unwrap();
+    let eq = result.equilibrium.unwrap();
+    assert!((result.reactions[0].rz - 10.).abs() < 1e-8);
+    assert!((eq.reaction_force_sum[1] - 10.).abs() < 1e-8);
+    assert!(eq.equilibrium_ok);
+}
+
+#[test]
 fn equilibrium_summary_3d_cantilever() {
     let input = make_3d_input(
         vec![(1, 0.0, 0.0, 0.0), (2, 4.0, 0.0, 0.0)],
@@ -1319,4 +1337,109 @@ fn self_checks_self_equilibrated_load_scales_3d() {
         let check = result.structured_diagnostics.iter().find(|d| d.phase.as_deref() == Some("self_check:static_balance")).unwrap();
         assert_eq!(check.severity, Severity::Info, "scale {scale}: {check:?}");
     }
+}
+
+/// 3D beam along X, fixed at node 1 except for what `edit` changes on that support, loaded at the
+/// far end in all three directions. 2 elements take the dense path, 12 the sparse one.
+fn sprung_beam_3d(n: usize, edit: impl Fn(&mut SolverInput3D)) -> SolverInput3D {
+    let mut input = make_3d_beam(
+        n, 3.0,
+        200e3, 0.3, 0.01, 1e-4, 1e-4, 2e-4,
+        vec![true, true, true, true, true, true],
+        None,
+        vec![SolverLoad3D::Nodal(SolverNodalLoad3D {
+            node_id: n + 1, fx: 4.0, fy: 7.0, fz: -10.0,
+            mx: 0.0, my: 0.0, mz: 0.0, bw: None,
+        })],
+    );
+    edit(&mut input);
+    input
+}
+
+/// The summary balances the loads and agrees with the reported reactions, direction by direction.
+fn assert_summary_matches_reactions(r: &AnalysisResults3D, label: &str) {
+    let eq = r.equilibrium.as_ref().unwrap();
+    let mut listed = [0.0; 6];
+    for x in &r.reactions {
+        for (sum, v) in listed.iter_mut().zip([x.fx, x.fy, x.fz, x.mx, x.my, x.mz]) { *sum += v; }
+    }
+    for i in 0..6 {
+        assert!((eq.reaction_force_sum[i] - listed[i]).abs() < 1e-6, "{label} dir {i}: {eq:?} vs {listed:?}");
+    }
+    for (i, load) in [4.0, 7.0, -10.0].into_iter().enumerate() {
+        assert!((eq.reaction_force_sum[i] + load).abs() < 1e-6, "{label} dir {i}: {eq:?}");
+    }
+    assert!(eq.equilibrium_ok && eq.residual_ok, "{label}: {eq:?}");
+}
+
+#[test]
+fn equilibrium_summary_3d_counts_ground_springs() {
+    for n in [2, 12] {
+        let vertical = sprung_beam_3d(n, |m| {
+            let s = m.supports.get_mut("1").unwrap();
+            (s.rz, s.kz) = (false, Some(5e4));
+        });
+        assert_summary_matches_reactions(&solve_3d(&vertical).unwrap(), &format!("kz, {n} elements"));
+
+        let all = sprung_beam_3d(n, |m| {
+            let s = m.supports.get_mut("1").unwrap();
+            (s.rx, s.ry, s.rz, s.rry) = (false, false, false, false);
+            (s.kx, s.ky, s.kz, s.kry) = (Some(2e4), Some(3e4), Some(5e4), Some(8e4));
+        });
+        assert_summary_matches_reactions(&solve_3d(&all).unwrap(), &format!("kx ky kz kry, {n} elements"));
+    }
+}
+
+#[test]
+fn equilibrium_summary_3d_counts_springs_of_an_inclined_support_once() {
+    for n in [2, 12] {
+        for settlement in [None, Some(0.002)] {
+            let input = sprung_beam_3d(n, |m| {
+                let mut s = m.supports["1"].clone();
+                s.node_id = n + 1;
+                (s.rx, s.ry, s.rz, s.rrx, s.rry, s.rrz) = (false, false, false, false, false, false);
+                (s.normal_x, s.normal_y, s.normal_z) = (Some(1.0), Some(2.0), Some(2.0));
+                s.is_inclined = Some(true);
+                (s.kx, s.ky, s.kz) = (Some(2e4), Some(3e4), Some(5e4));
+                s.dz = settlement;
+                m.supports.insert("2".into(), s);
+            });
+            let r = solve_3d(&input).unwrap();
+            assert_summary_matches_reactions(&r, &format!("inclined, {n} elements, dz {settlement:?}"));
+        }
+    }
+}
+
+#[test]
+fn equilibrium_summary_3d_duplicate_rigid_supports_beside_a_spring() {
+    // Two rigid supports share node 1 and overlap in x and y; the far end stands on springs.
+    let input = sprung_beam_3d(2, |m| {
+        let mut second = m.supports["1"].clone();
+        (second.rz, second.rrx, second.rry, second.rrz) = (false, false, false, false);
+        let mut spring = second.clone();
+        (spring.node_id, spring.rx, spring.ry) = (3, false, false);
+        (spring.ky, spring.kz) = (Some(3e4), Some(5e4));
+        m.supports.insert("2".into(), second);
+        m.supports.insert("3".into(), spring);
+    });
+    assert_summary_matches_reactions(&solve_3d(&input).unwrap(), "duplicate rigid");
+}
+
+#[test]
+fn equilibrium_summary_3d_counts_ground_springs_with_constraints() {
+    // The sprung node is the dependent end of a tie, so its spring force goes through the constraint.
+    let solver = sprung_beam_3d(3, |m| {
+        let mut s = m.supports["1"].clone();
+        s.node_id = 4;
+        (s.rx, s.ry, s.rz, s.rrx, s.rry, s.rrz) = (false, false, false, false, false, false);
+        s.kz = Some(5e4);
+        m.supports.insert("2".into(), s);
+    });
+    let constraints: Vec<Constraint> = vec![serde_json::from_value(serde_json::json!(
+        {"type": "equalDOF", "masterNode": 3, "slaveNode": 4, "dofs": [2]}
+    )).unwrap()];
+    let r = solve_constrained_3d(&ConstrainedInput3D { solver, constraints }).unwrap();
+    let spring = r.reactions.iter().find(|x| x.node_id == 4).unwrap();
+    assert!(spring.fz > 1.0, "the spring must carry load: {spring:?}");
+    assert_summary_matches_reactions(&r, "constrained");
 }

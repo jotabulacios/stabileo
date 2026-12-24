@@ -1611,7 +1611,7 @@ mod r2 {
         for plane in Plane::ALL {
             let spatial = embed_2d(&settlement, plane).unwrap();
             calls.push(serde_json::json!({"api":"solve_pdelta_3d","input":spatial,"maxIter":100,"converged":true,"nonzeroTip":true}));
-            calls.push(serde_json::json!({"api":"solve_corotational_3d","input":spatial,"error":"prescribed"}));
+            calls.push(serde_json::json!({"api":"solve_corotational_3d","input":spatial,"maxIter":100,"converged":true,"nonzeroTip":true}));
             calls.push(serde_json::json!({"api":"solve_fiber_nonlinear_3d","input":fiber_input_3d(&spatial,100),"error":"prescribed"}));
             calls.push(serde_json::json!({"api":"solve_ssi_3d","input":SSIInput3D { solver:spatial,soil_springs:vec![],max_iter:100,tolerance:1e-10 },"error":"prescribed"}));
         }
@@ -3527,11 +3527,7 @@ mod r6 {
                 let translation = plane.point(extension, extension);
                 let expected = serde_json::json!([{"nodeId":2,"ux":translation[0],"uy":translation[1],"uz":translation[2],"rx":0.0,"ry":0.0,"rz":0.0}]);
                 for api in ["solve_3d", "solve_corotational_3d"] {
-                    if api == "solve_corotational_3d" {
-                        calls.push(serde_json::json!({"api":api,"input":spatial,"maxIter":60,"error":"prescribed"}));
-                    } else {
-                        calls.push(serde_json::json!({"api":api,"input":spatial,"converged":true,"expectedDisplacements":expected}));
-                    }
+                    calls.push(serde_json::json!({"api":api,"input":spatial,"maxIter":60,"converged":true,"expectedDisplacements":expected}));
                 }
             }
         }
@@ -3604,13 +3600,6 @@ mod r6 {
     #[test]
     fn r6_rotated_pure_axial_settlement_does_not_invent_bending() {
         for case in axial_calls() {
-            if case["error"].is_string() {
-                assert!(super::r2::call(&case)
-                    .unwrap_err()
-                    .to_lowercase()
-                    .contains("prescribed"));
-                continue;
-            }
             let result: serde_json::Value =
                 serde_json::from_str(&super::r2::call(&case).unwrap()).unwrap();
             assert_eq!(result["converged"], true);

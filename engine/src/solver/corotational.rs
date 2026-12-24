@@ -13,6 +13,8 @@ use super::sparse_tangent::{
     cached_symbolic, solve_tangent_sparse_diagnosed, tangent_free_sparse_triplets, SparseSymbolicCache,
 };
 
+mod prescribed_motion;
+
 /// Resolve the local-Y reference ONCE from the INITIAL element geometry so the
 /// initial and corotated (deformed) local frames share the same reference.
 ///
@@ -706,10 +708,77 @@ fn scaled_loads_3d(input: &SolverInput3D, factor: f64) -> SolverInput3D {
                 p.py *= factor;
                 p.pz *= factor;
             }
+            SolverLoad3D::Thermal(t) => {
+                for v in [&mut t.dt_uniform, &mut t.dt_gradient_y, &mut t.dt_gradient_z] {
+                    *v *= factor;
+                }
+            }
             _ => {}
         }
     }
     m
+}
+
+/// Stress-free axial strain Σα·ΔT of each uniformly heated member.
+fn uniform_thermal_strains_3d(input: &SolverInput3D) -> std::collections::BTreeMap<usize, f64> {
+    let mut strains = std::collections::BTreeMap::new();
+    for load in &input.loads {
+        if let SolverLoad3D::Thermal(t) = load {
+            *strains.entry(t.element_id).or_insert(0.0) += t.alpha() * t.dt_uniform;
+        }
+    }
+    strains
+}
+
+/// The loads that are forces on the nodes. Member temperature is not one: the
+/// co-rotational element carries it as an eigenstrain, in its internal force.
+fn external_loads_3d(input: &SolverInput3D) -> std::borrow::Cow<'_, [SolverLoad3D]> {
+    if input.loads.iter().any(|l| matches!(l, SolverLoad3D::Thermal(_))) {
+        input.loads.iter().filter(|l| !matches!(l, SolverLoad3D::Thermal(_))).cloned().collect::<Vec<_>>().into()
+    } else {
+        input.loads.as_slice().into()
+    }
+}
+
+/// Only a uniform temperature on frame and truss members is modelled (cables are
+/// refused with any load by the element validity gate).
+fn refuse_unsupported_thermal_3d(input: &SolverInput3D) -> Result<(), String> {
+    let refused = |what: &str, at: String| Err(format!(
+        "Corotational analysis does not support {what} ({at}); it would solve the model without them. \
+         Remove them or use an analysis that supports them."
+    ));
+    for load in &input.loads {
+        match load {
+            SolverLoad3D::Thermal(t) if t.dt_gradient_y != 0.0 || t.dt_gradient_z != 0.0 => {
+                return refused("thermal loads with a gradient through the depth", format!("member {}", t.element_id));
+            }
+            SolverLoad3D::PlateThermal(t) | SolverLoad3D::QuadThermal(t)
+            | SolverLoad3D::Quad9Thermal(t) | SolverLoad3D::CurvedShellThermal(t) => {
+                return refused("thermal loads on shells", format!("shell {}", t.element_id));
+            }
+            _ => {}
+        }
+    }
+    for (id, strain) in uniform_thermal_strains_3d(input) {
+        if !strain.is_finite() || strain <= -1.0 {
+            return Err(format!(
+                "Corotational analysis: the thermal loads of member {id} give it a free strain of {strain}, \
+                 which leaves no positive stress-free length."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fractions of the full temperature acting in one assembly. They differ only in
+/// the first iteration of an increment, whose tangent keeps the axial force of the
+/// last converged state: the new temperature with the old displacements is the fully
+/// restrained force EA·α·ΔT, which a member free to expand never carries and which
+/// alone exceeds the buckling load of a slender one.
+#[derive(Clone, Copy)]
+struct ThermalFactors {
+    force: f64,
+    tangent: f64,
 }
 
 /// Public entry point for co-rotational assembly (used by arc-length solver).
@@ -1644,6 +1713,7 @@ fn checked_corotational_frames_3d(input: &SolverInput3D) -> Result<SolverInput3D
 /// - Full co-rotational treatment for trusses/cables (exact for any rotation)
 /// - Updated Lagrangian with geometric stiffness for frame elements
 /// - Incremental-iterative loading with Newton-Raphson inner loops
+/// - Prescribed support translations along the global axes, ramped with the loads
 ///
 /// References:
 ///   - Crisfield, "Non-linear Finite Element Analysis of Solids and Structures" Vol 1&2
@@ -1687,13 +1757,12 @@ pub fn solve_corotational_3d(
         return Err("Corotational 3D solver does not support shell elements. \
             Use the linear solver for models with plates, quads, or shells.".into());
     }
-    // As in 2D: no prescribed-displacement term, and
-    // temperature as fixed global forces.
+    prescribed_motion::refuse_unsupported_motion(input)?;
     super::feature_gates::refuse_3d(input, "Corotational analysis", &[
-        super::feature_gates::Feature::PrescribedDisplacements, super::feature_gates::Feature::ThermalLoads,
         // The 3D co-rotational element has no warping DOF.
         super::feature_gates::Feature::Warping,
     ])?;
+    refuse_unsupported_thermal_3d(input)?;
     crate::element::connector::refuse_for_corotational_3d(input, "Corotational analysis")?;
     let input = &checked_corotational_frames_3d(input)?;
     let dof_num = DofNumbering::build_3d(input);
@@ -1716,8 +1785,27 @@ pub fn solve_corotational_3d(
     let (asm, support_magnitude) = assembly::physical_stiffness(|| assembly::assemble_3d_with_magnitude(input, &dof_num));
     let rank = super::stability::OperatorRank::for_3d(input, &dof_num, cs.as_ref());
     rank.check_rounding(&super::stability::dense_free_block(&asm.k, &dof_num), None, support_magnitude.as_ref())?;
-    let f_total = asm.f.clone();
+    let thermal_strains = uniform_thermal_strains_3d(input);
+    let has_thermal = thermal_strains.values().any(|s| *s != 0.0);
+    let f_total = if has_thermal {
+        assembly::assemble_load_vector_3d_dense(input, &external_loads_3d(input), &dof_num, &asm.inclined_transforms)
+    } else {
+        asm.f.clone()
+    };
+    // Force scale of the temperature, EA·α·ΔT over the heated members: the
+    // convergence reference where no other load gives one.
+    let thermal_force = if has_thermal {
+        let ea: std::collections::HashMap<usize, f64> = {
+            let e: std::collections::HashMap<_, _> = crate::ordered::values(&input.materials).map(|m| (m.id, m.e * 1000.0)).collect();
+            let a: std::collections::HashMap<_, _> = crate::ordered::values(&input.sections).map(|s| (s.id, s.a)).collect();
+            crate::ordered::values(&input.elements).map(|el| (el.id, e[&el.material_id] * a[&el.section_id])).collect()
+        };
+        thermal_strains.iter().fold(0.0f64, |norm, (id, strain)| norm.hypot(ea[id] * strain))
+    } else {
+        0.0
+    };
     let has_releases = super::stability::has_member_releases_3d(input);
+    let motion = prescribed_motion::SupportMotion::new(input, &dof_num);
 
     let mut u_full = vec![0.0; n];
     let mut total_iterations = 0;
@@ -1738,18 +1826,21 @@ pub fn solve_corotational_3d(
 
         let mut nr_converged = false;
         let mut cached_factor: Option<CachedTangentFactor> = None;
-        for _iter in 0..max_iter {
+        // Where the supports go in this increment, until its first (tangent) step moves them.
+        let mut supports_to = motion.as_ref().map(|m| m.at(load_factor));
+        for iter in 0..max_iter {
             total_iterations += 1;
 
             let mut f_int = vec![0.0; n];
             let sparse_tangent = ns >= SPARSE_THRESHOLD;
             let u_geom = assembly::to_global(&u_full, n, &asm.inclined_transforms);
             let mut current_frames = std::collections::BTreeMap::new();
-            let stiffness = ActiveStiffness::assemble(
-                &dof_num, sparse_tangent, &asm.inclined_transforms, &mut f_int,
+            let mut assemble_at = |tangent_factor: f64, internal: &mut [f64]| ActiveStiffness::assemble(
+                &dof_num, sparse_tangent, &asm.inclined_transforms, internal,
                 |internal, mut scatter| {
                     assemble_corotational_3d_impl_with_magnitude(
                         input, &dof_num, &u_geom, internal, &mut scatter, left_hand,
+                        ThermalFactors { force: load_factor, tangent: tangent_factor },
                         |element, axes| {
                             if has_releases { current_frames.insert(element, axes); }
                         },
@@ -1757,7 +1848,8 @@ pub fn solve_corotational_3d(
                     add_spring_contributions_3d(input, &dof_num, &u_geom, internal, &mut |i, j, k| scatter(i, j, k, k.abs()));
                 },
             );
-            let ActiveStiffness { dense: k_t, rows: trip_rows, cols: trip_cols, values: trip_vals, .. } = &stiffness;
+            let predictor = has_thermal && iter == 0;
+            let mut stiffness = assemble_at(if predictor { converged_factor } else { load_factor }, &mut f_int);
 
             // Residual R = F_ext - f_int
             let mut residual = vec![0.0; n];
@@ -1766,10 +1858,26 @@ pub fn solve_corotational_3d(
             }
 
             // Reduce residual and check convergence on independent DOFs
-            let r_f: Vec<f64> = residual[..nf].to_vec();
-            let rel_error = metric.relative_residual(&residual, &f_ext, None, cs.as_ref());
+            let mut r_f: Vec<f64> = residual[..nf].to_vec();
+            let rel_error = match &motion {
+                // Not a state of this increment until the supports have moved.
+                Some(_) if supports_to.is_some() => f64::INFINITY,
+                // With no applied force, use the restrained thermal force at this
+                // increment. A prescribed motion must have reached its target first.
+                _ if has_thermal && metric.free_norm(&f_ext, cs.as_ref()) == 0.0 => {
+                    metric.residual_against(&residual, load_factor * thermal_force, cs.as_ref())
+                }
+                None => metric.relative_residual(&residual, &f_ext, None, cs.as_ref()),
+                Some(motion) => motion.relative_error(&metric, &residual, &f_ext, load_factor, || {
+                    prescribed_motion::largest_member_force(input, &dof_num, &u_geom, left_hand)
+                }),
+            };
 
             if rel_error < tolerance {
+                if predictor {
+                    // The state is judged by its own tangent, not by the predictor's.
+                    stiffness = assemble_at(load_factor, &mut vec![0.0; n]);
+                }
                 let active_releases = if has_releases {
                     super::stability::released_rotations_in_frames(input, &dof_num, |e| current_frames.get(&e.id).copied())
                         .unwrap_or_default()
@@ -1779,6 +1887,12 @@ pub fn solve_corotational_3d(
                 stiffness.check(&rank, &dof_num, Some(&active_releases))?;
                 nr_converged = true;
                 break;
+            }
+
+            let ActiveStiffness { dense: k_t, rows: trip_rows, cols: trip_cols, values: trip_vals, .. } = &stiffness;
+            if let Some(to) = &supports_to {
+                let step: Vec<f64> = to.iter().zip(&u_full[nf..]).map(|(to, at)| to - at).collect();
+                prescribed_motion::subtract_support_step(&mut r_f, &step, k_t, (trip_rows, trip_cols, trip_vals));
             }
 
             // Solve K_T * delta_u = R (with constraint reduction if present)
@@ -1854,6 +1968,11 @@ pub fn solve_corotational_3d(
             for i in 0..nf {
                 u_full[i] += delta_u[i];
             }
+            if let Some(to) = supports_to.take() {
+                u_full[nf..].copy_from_slice(&to);
+                // Modified Newton iterates on the tangent of the moved state.
+                cached_factor = None;
+            }
         }
 
         if !nr_converged {
@@ -1902,7 +2021,7 @@ pub(super) fn assemble_corotational_3d_impl(
     scatter: &mut impl FnMut(usize, usize, f64),
     left_hand: bool,
 ) {
-    assemble_corotational_3d_impl_with_magnitude(input, dof_num, u_full, f_int, &mut |i, j, k, _| scatter(i, j, k), left_hand, |_, _| {});
+    assemble_corotational_3d_impl_with_magnitude(input, dof_num, u_full, f_int, &mut |i, j, k, _| scatter(i, j, k), left_hand, ThermalFactors { force: 1.0, tangent: 1.0 }, |_, _| {});
 }
 
 fn assemble_corotational_3d_impl_with_magnitude(
@@ -1912,6 +2031,7 @@ fn assemble_corotational_3d_impl_with_magnitude(
     f_int: &mut [f64],
     scatter: &mut impl FnMut(usize, usize, f64, f64),
     left_hand: bool,
+    thermal: ThermalFactors,
     mut record_frame: impl FnMut(usize, [[f64; 3]; 3]),
 ) {
     let node_by_id: std::collections::HashMap<usize, &SolverNode3D> =
@@ -1920,6 +2040,7 @@ fn assemble_corotational_3d_impl_with_magnitude(
         crate::ordered::values(&input.materials).map(|m| (m.id, m)).collect();
     let sec_by_id: std::collections::HashMap<usize, &SolverSection3D> =
         crate::ordered::values(&input.sections).map(|s| (s.id, s)).collect();
+    let thermal_strains = uniform_thermal_strains_3d(input);
 
     for elem in crate::ordered::values(&input.elements) {
         let node_i = node_by_id[&elem.node_i];
@@ -1929,10 +2050,12 @@ fn assemble_corotational_3d_impl_with_magnitude(
 
         let e = mat.e * 1000.0; // MPa → kN/m²
         let g = e / (2.0 * (1.0 + mat.nu));
+        let full = e * sec.a * thermal_strains.get(&elem.id).copied().unwrap_or(0.0);
+        let thermal = ThermalFactors { force: thermal.force * full, tangent: thermal.tangent * full };
 
         if elem.elem_type == "truss" || elem.elem_type == "cable" {
             assemble_truss_corotational_3d(
-                dof_num, elem, node_i, node_j, e, sec.a,
+                dof_num, elem, node_i, node_j, e, sec.a, thermal,
                 u_full, f_int, scatter,
             );
         } else {
@@ -1953,7 +2076,7 @@ fn assemble_corotational_3d_impl_with_magnitude(
 
             if let Some(axes) = assemble_frame_corotational_3d(
                 dof_num, elem, node_i, node_j,
-                e, sec.a, sec.iy, sec.iz, sec.j, g, phi_y, phi_z,
+                e, sec.a, sec.iy, sec.iz, sec.j, g, phi_y, phi_z, thermal,
                 u_full, f_int, scatter, left_hand,
             ) {
                 record_frame(elem.id, axes);
@@ -1965,7 +2088,7 @@ fn assemble_corotational_3d_impl_with_magnitude(
 /// Co-rotational treatment for a 3D truss/cable element.
 ///
 /// Exact for arbitrary rotations. Uses deformed geometry to compute:
-/// - Axial force: N = EA/L0 * (L_n - L_0)
+/// - Axial force: N = EA/L0 * (L_n - L_0) - EA·α·ΔT (`thermal`, already times EA)
 /// - Internal force: f = N * r, where r = deformed direction
 /// - Tangent: K = (EA/L0) * r⊗r + (N/L_n) * (I_block - r⊗r)
 fn assemble_truss_corotational_3d(
@@ -1975,6 +2098,7 @@ fn assemble_truss_corotational_3d(
     node_j: &SolverNode3D,
     e: f64,
     a: f64,
+    thermal: ThermalFactors,
     u_full: &[f64],
     f_int: &mut [f64],
     scatter: &mut impl FnMut(usize, usize, f64, f64),
@@ -2009,7 +2133,8 @@ fn assemble_truss_corotational_3d(
     }
 
     let r = [dx_n / l_n, dy_n / l_n, dz_n / l_n];
-    let axial_force = e * a / l0 * elong;
+    let elastic = e * a / l0 * elong;
+    let axial_force = elastic - thermal.force;
 
     // Internal force: f = N * [-r, r]
     let signs: [f64; 6] = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
@@ -2019,7 +2144,7 @@ fn assemble_truss_corotational_3d(
 
     // Tangent: K = (EA/L0) * R⊗R + (N/L_n) * (Z - R⊗R)
     let ea_l0 = e * a / l0;
-    let n_over_l = if l_n > 1e-15 { axial_force / l_n } else { 0.0 };
+    let n_over_l = if l_n > 1e-15 { (elastic - thermal.tangent) / l_n } else { 0.0 };
 
     for i in 0..6 {
         for j in 0..6 {
@@ -2042,7 +2167,7 @@ fn assemble_truss_corotational_3d(
 /// Uses the direct natural deformation approach:
 /// 1. Compute corotated axes from deformed node positions
 /// 2. Extract natural deformations (rigid body removed)
-/// 3. f_local = K_local * d_nat
+/// 3. f_local = K_local * d_nat, less EA·α·ΔT (`thermal`, already times EA) in the axial force
 /// 4. f_global = T_n^T * f_local
 /// 5. K_T = T_n^T * K_local * T_n + K_geometric
 fn assemble_frame_corotational_3d(
@@ -2058,6 +2183,7 @@ fn assemble_frame_corotational_3d(
     g: f64,
     phi_y: f64,
     phi_z: f64,
+    thermal: ThermalFactors,
     u_full: &[f64],
     f_int: &mut [f64],
     scatter: &mut impl FnMut(usize, usize, f64, f64),
@@ -2121,7 +2247,7 @@ fn assemble_frame_corotational_3d(
     ];
 
     // Local stiffness (using original length)
-    let k_local = frame_local_stiffness_3d(
+    let mut k_local = frame_local_stiffness_3d(
         e, a, iy, iz, j, l0, g,
         Hinge3D::from_elem(elem), phi_y, phi_z,
     );
@@ -2137,7 +2263,8 @@ fn assemble_frame_corotational_3d(
 
     // Wagner torque (see `add_wagner_torque`); the tangent below carries the same term.
     let kg_sec = wagner_section(a, iy, iz);
-    let axial_p = -f_local[0]; // Tension positive
+    let axial_p = -f_local[0] - thermal.tangent; // Tension positive
+    subtract_thermal_force(&mut f_local, thermal.force);
     add_wagner_torque(&mut f_local, &d_nat, elem, &kg_sec, l_n);
 
     // Corotated transformation matrix
@@ -2162,6 +2289,18 @@ fn assemble_frame_corotational_3d(
     }
 
     // Tangent stiffness: T_n^T * K_local * T_n
+    if thermal.force != 0.0 {
+        // The end shears turn with the current length (`current_length_shears`), and so
+        // does the chord. An elastic strain is too small for the difference to matter;
+        // a free thermal strain is not, and at finite rotation Newton diverged on it.
+        let r = l0 / l_n;
+        for k in [1, 2, 7, 8] {
+            for m in 0..12 {
+                k_local[k * 12 + m] *= r;
+                k_local[m * 12 + k] *= r;
+            }
+        }
+    }
     let k_glob = transform_stiffness(&k_local, &t_n, 12);
 
     // Geometric stiffness (Przemieniecki formula, plus the Wagner term above)
@@ -2541,7 +2680,7 @@ fn build_final_results_3d(
     pre_solve_diags: Vec<StructuredDiagnostic>,
     its: &[assembly::InclinedTransformData],
 ) -> Result<AnalysisResults3D, String> {
-    let f_applied = assembly::assemble_load_vector_3d_dense(input, &input.loads, dof_num, its);
+    let f_applied = assembly::assemble_load_vector_3d_dense(input, &external_loads_3d(input), dof_num, its);
     // Reverse the inclined-support rotation to get TRUE global displacements
     // — see the 2D build_final_results for the full rationale.
     let mut u_geom = u_full.to_vec();
@@ -2578,6 +2717,13 @@ fn build_final_results_3d(
     })
 }
 
+/// Takes the axial force EA·α·ΔT of a uniform temperature, `thermal`, out of the local
+/// end forces: N = EA·(ε − α·ΔT). Before `add_wagner_torque`, which acts on the real N.
+fn subtract_thermal_force(f_local: &mut [f64; 12], thermal: f64) {
+    f_local[0] += thermal;
+    f_local[6] -= thermal;
+}
+
 /// Compute element internal forces using co-rotational natural deformations (3D).
 /// Member end forces of the deformed state (3D): the co-rotational elastic
 /// forces K·d_nat plus the fixed-end forces of the member loads, with the
@@ -2596,6 +2742,15 @@ fn compute_corotational_forces_3d(
     let zero = vec![0.0; dof_num.n_total];
     let (eigenstrain_loads, dead_loads): (Vec<_>, Vec<_>) = input.loads.iter().cloned()
         .partition(|load| matches!(load, SolverLoad3D::Thermal(_)));
+    // The uniform part is already in the elastic forces below.
+    let eigenstrain_loads: Vec<_> = eigenstrain_loads.into_iter()
+        .filter_map(|load| match load {
+            SolverLoad3D::Thermal(t) if t.dt_gradient_y != 0.0 || t.dt_gradient_z != 0.0 => {
+                Some(SolverLoad3D::Thermal(SolverThermalLoad3D { dt_uniform: 0.0, ..t }))
+            }
+            _ => None,
+        })
+        .collect();
     let fixed_end: std::collections::HashMap<usize, ElementForces3D> =
         super::linear::compute_internal_forces_3d_with_loads(input, &dead_loads, dof_num, &zero)
             .into_iter()
@@ -2709,7 +2864,8 @@ fn add_wagner_torque(
     f_local[9] += tw;
 }
 
-/// The co-rotational elastic part of the member end forces, K·d_nat (3D).
+/// The co-rotational elastic part of the member end forces, K·d_nat (3D), with the
+/// uniform temperature's EA·α·ΔT taken out of the axial force.
 fn elastic_corotational_forces_3d(
     input: &SolverInput3D,
     dof_num: &DofNumbering,
@@ -2724,6 +2880,7 @@ fn elastic_corotational_forces_3d(
         crate::ordered::values(&input.materials).map(|m| (m.id, m)).collect();
     let sec_by_id: std::collections::HashMap<usize, &SolverSection3D> =
         crate::ordered::values(&input.sections).map(|s| (s.id, s)).collect();
+    let thermal_strains = uniform_thermal_strains_3d(input);
 
     for elem in crate::ordered::values(&input.elements) {
         let node_i = node_by_id[&elem.node_i];
@@ -2733,6 +2890,7 @@ fn elastic_corotational_forces_3d(
 
         let e = mat.e * 1000.0;
         let g = e / (2.0 * (1.0 + mat.nu));
+        let thermal = e * sec.a * thermal_strains.get(&elem.id).copied().unwrap_or(0.0);
 
         if elem.elem_type == "truss" || elem.elem_type == "cable" {
             let dx0 = node_j.x - node_i.x;
@@ -2752,7 +2910,7 @@ fn elastic_corotational_forces_3d(
             let dz_n = dz0 + uj[2] - ui[2];
             let l_n = (dx_n * dx_n + dy_n * dy_n + dz_n * dz_n).sqrt();
             let elong = elongation(&[dx0, dy0, dz0], &[uj[0] - ui[0], uj[1] - ui[1], uj[2] - ui[2]], l0, l_n);
-            let n_axial = e * sec.a / l0 * elong;
+            let n_axial = e * sec.a / l0 * elong - thermal;
 
             forces.push(ElementForces3D {
                 element_id: elem.id, length: l_n,
@@ -2852,6 +3010,7 @@ fn elastic_corotational_forces_3d(
             }
         }
         current_length_shears(&mut f_local, l0, l_n);
+        subtract_thermal_force(&mut f_local, thermal);
         // The same Wagner torque the residual carries, so the reported member
         // torques balance the applied torques and the reactions.
         add_wagner_torque(&mut f_local, &d_nat, elem, &wagner_section(sec.a, sec.iy, sec.iz), l_n);
@@ -3600,6 +3759,44 @@ mod r10_tests {
         thermal_3d(false);
     }
 
+    /// The truss tangent is exact: it is the derivative of the internal force of the
+    /// heated bar at a finite rotation, and the predictor's differs in N alone.
+    #[test]
+    fn heated_truss_tangent_is_the_derivative_of_its_internal_force() {
+        let mut m: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/reaction-recovery-3d.json")).unwrap();
+        m["elements"]["1"]["type"] = json!("truss");
+        m["loads"] = json!([{"type":"thermal","data":{"elementId":1,"dtUniform":2000.0,"dtGradientY":0.0,"dtGradientZ":0.0,"alpha":0.00001}}]);
+        let input: SolverInput3D = serde_json::from_value(m).unwrap();
+        let dofs = DofNumbering::build_3d(&input);
+        let n = dofs.n_total;
+        let at = |u: &[f64], tangent: f64| {
+            let (mut f, mut k) = (vec![0.0; n], vec![0.0; n * n]);
+            assemble_corotational_3d_impl_with_magnitude(
+                &input, &dofs, u, &mut f, &mut |i, j, v, _| k[i * n + j] += v, false,
+                ThermalFactors { force: 1.0, tangent }, |_, _| {},
+            );
+            (f, k)
+        };
+        let mut u = vec![0.0; n];
+        for (local, v) in [-1.2, 1.7, 0.9].into_iter().enumerate() {
+            u[dofs.global_dof(1, local).unwrap()] = v;
+        }
+        let (force, k) = at(&u, 1.0);
+        let (same_force, cold) = at(&u, 0.0);
+        assert_eq!(force, same_force);
+        let scale = k.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        let ends = [0, 1].map(|node| [0, 1, 2].map(|d| dofs.global_dof(node, d).unwrap()));
+        for j in ends.into_iter().flatten() {
+            let h = 1e-6;
+            let shifted = |d: f64| { let mut v = u.clone(); v[j] += d; at(&v, 1.0).0 };
+            let (plus, minus) = (shifted(h), shifted(-h));
+            for i in ends.into_iter().flatten() {
+                assert!((k[i * n + j] - (plus[i] - minus[i]) / (2.0 * h)).abs() < 1e-7 * scale);
+            }
+        }
+        assert!(k.iter().zip(&cold).any(|(a, b)| (a - b).abs() > 1e-3 * scale));
+    }
+
     #[test]
     fn issue_1952_r10_native_thermal_refusals_unchanged() {
         use super::super::arc_length::*;
@@ -3618,7 +3815,12 @@ mod r10_tests {
             let mut m: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/reaction-recovery-3d.json")).unwrap();
             m["loads"] = json!([{"type":"thermal","data":{"elementId":1,"dtUniform":dt,"dtGradientY":dt,"dtGradientZ":dt,"alpha":0.00001,"depthY":0.2,"depthZ":0.3}}]);
             let input: SolverInput3D = serde_json::from_value(m).unwrap();
-            assert!(solve_corotational_3d(&input, 40, 1e-9, 2, false).unwrap_err().contains("thermal loads"));
+            let solved = solve_corotational_3d(&input, 40, 1e-9, 2, false);
+            if dt == 0.0 {
+                assert!(solved.unwrap().converged);
+            } else {
+                assert!(solved.unwrap_err().contains("thermal loads with a gradient"));
+            }
         }
     }
 }

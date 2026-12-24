@@ -1805,7 +1805,7 @@ fn solve_constrained_2d_dense_validated(
          super::self_checks::residual_energy(&fcs.reduce_vector(&r_full), &f_reduced, &(0..n_free_indep).map(|i| k_reduced[i*n_free_indep+i]).collect::<Vec<_>>()))
     };
 
-    let equilibrium = linear::compute_equilibrium_summary_2d(&asm.f, &reactions_vec, &dof_num, rel_residual, &asm.inclined_transforms_2d);
+    let equilibrium = linear::compute_equilibrium_summary_2d(&asm.f, &reactions, &dof_num, rel_residual, &asm.inclined_transforms_2d);
 
     // Solver-path diagnostic — report the actual solver that produced the result
     constraint_diags.push(StructuredDiagnostic::global(
@@ -1991,7 +1991,7 @@ pub(super) fn solve_constrained_2d_sparse(
     let mut element_forces = linear::compute_internal_forces_2d(&input.solver, dof_num, &u_full);
     element_forces.sort_by_key(|ef| ef.element_id);
 
-    let equilibrium = linear::compute_equilibrium_summary_2d(&f, &reactions_vec, dof_num, rel_residual, &stiff.inclined_transforms_2d);
+    let equilibrium = linear::compute_equilibrium_summary_2d(&f, &reactions, dof_num, rel_residual, &stiff.inclined_transforms_2d);
 
     constraint_diags.push(StructuredDiagnostic::global(
         DiagnosticCode::SparseCholesky,
@@ -2294,7 +2294,7 @@ fn solve_constrained_3d_shared(input: &ConstrainedInput3D, analysis: crate::know
          super::self_checks::residual_energy(&fcs.reduce_vector(&r_full), &f_reduced, &k_reduced.diagonal()))
     };
 
-    let equilibrium = linear::compute_equilibrium_summary_3d(applied, &reactions_vec, &dof_num, rel_residual, &sasm.inclined_transforms);
+    let equilibrium = linear::compute_equilibrium_summary_3d(applied, &reactions, &dof_num, rel_residual, &sasm.inclined_transforms);
 
     // Solver-path diagnostic — report the actual solver that produced the result
     // One dispatch, not two: the label used to be re-derived by matching on the

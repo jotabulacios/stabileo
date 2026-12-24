@@ -511,6 +511,15 @@ impl EquilibriumMetric {
         let reference = applied.max(support);
         Self::residual_ratio(r, reference)
     }
+
+    /// The residual relative to a force scale the load vector does not show, such as
+    /// the restrained force of a temperature.
+    pub(crate) fn residual_against(&self, residual: &[f64], reference: f64, cs: Option<&FreeConstraintSystem>) -> f64 {
+        if residual.iter().any(|v| !v.is_finite()) {
+            return f64::INFINITY;
+        }
+        Self::residual_ratio(self.free_norm(residual, cs), reference)
+    }
 }
 
 #[cfg(test)]

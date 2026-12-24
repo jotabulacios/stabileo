@@ -962,7 +962,7 @@ impl PreparedStatic2D<'_> {
                 let mut element_forces = compute_internal_forces_2d_typed(input, loads, dof_num, &u_full, &self.properties);
                 element_forces.sort_by_key(|ef| ef.element_id);
 
-                let equilibrium = compute_equilibrium_summary_2d(&f, &reactions_vec, dof_num, 0.0, &self.inclined_transforms_2d);
+                let equilibrium = compute_equilibrium_summary_2d(&f, &reactions, dof_num, 0.0, &self.inclined_transforms_2d);
 
                 let mut structured = Vec::new();
                 structured.extend(self.pre_solve_diags.iter().cloned());
@@ -1053,7 +1053,7 @@ impl PreparedStatic2D<'_> {
                     res2.sqrt() / f2.sqrt().max(1e-30)
                 };
 
-                let equilibrium = compute_equilibrium_summary_2d(&f, &reactions_vec, dof_num, rel_residual, &self.inclined_transforms_2d);
+                let equilibrium = compute_equilibrium_summary_2d(&f, &reactions, dof_num, rel_residual, &self.inclined_transforms_2d);
 
                 // Build structured diagnostics — same contract as before
                 let mut structured = Vec::new();
@@ -1198,7 +1198,7 @@ impl PreparedStatic2D<'_> {
                 let mut element_forces = compute_internal_forces_2d_typed(input, loads, dof_num, &u_full, &self.properties);
                 element_forces.sort_by_key(|ef| ef.element_id);
 
-                let equilibrium = compute_equilibrium_summary_2d(&f, &reactions_vec, dof_num, rel_residual, &self.inclined_transforms_2d);
+                let equilibrium = compute_equilibrium_summary_2d(&f, &reactions, dof_num, rel_residual, &self.inclined_transforms_2d);
 
                 // Build structured diagnostics — same contract as the dense path
                 let mut structured = Vec::new();
@@ -1370,7 +1370,7 @@ impl PreparedStatic2D<'_> {
                 let mut element_forces = compute_internal_forces_2d_typed(input, loads, dof_num, &u_full, &self.properties);
                 element_forces.sort_by_key(|ef| ef.element_id);
 
-                let equilibrium = compute_equilibrium_summary_2d(&f, &reactions_vec, dof_num, rel_residual, &self.inclined_transforms_2d);
+                let equilibrium = compute_equilibrium_summary_2d(&f, &reactions, dof_num, rel_residual, &self.inclined_transforms_2d);
 
                 // Build structured diagnostics — same contract as the other paths
                 let mut structured = Vec::new();
@@ -2169,7 +2169,7 @@ impl PreparedStatic3D {
         let plate_stresses = compute_plate_stresses(input, dof_num, &u_full, Some(loads));
         let quad_stresses = compute_quad_stresses(input, dof_num, &u_full, Some(loads));
 
-        let equilibrium = compute_equilibrium_summary_3d(&f, &reactions_vec, dof_num, 0.0, &p.inclined_transforms);
+        let equilibrium = compute_equilibrium_summary_3d(&f, &reactions, dof_num, 0.0, &p.inclined_transforms);
 
         let mut structured = Vec::new();
         structured.extend(self.pre_solve_diags.iter().cloned());
@@ -2281,7 +2281,7 @@ impl PreparedStatic3D {
         let plate_stresses = compute_plate_stresses(input, dof_num, &u_full, Some(loads));
         let quad_stresses = compute_quad_stresses(input, dof_num, &u_full, Some(loads));
 
-        let equilibrium = compute_equilibrium_summary_3d(&f, &reactions_vec, dof_num, rel_residual, &p.inclined_transforms);
+        let equilibrium = compute_equilibrium_summary_3d(&f, &reactions, dof_num, rel_residual, &p.inclined_transforms);
 
         // Build structured diagnostics for dense path — same contract as sparse path
         let mut structured = Vec::new();
@@ -2592,7 +2592,7 @@ impl PreparedStatic3D {
         });
 
         // Compute equilibrium summary from assembled force vector (includes all load types)
-        let equilibrium = compute_equilibrium_summary_3d(&f, &reactions_vec, dof_num, rel_residual, &p.inclined_transforms);
+        let equilibrium = compute_equilibrium_summary_3d(&f, &reactions, dof_num, rel_residual, &p.inclined_transforms);
 
         let mut results = AnalysisResults3D {
             displacements,
@@ -2926,7 +2926,7 @@ impl PreparedStatic3D {
         });
 
         // Compute equilibrium summary from assembled force vector (includes all load types)
-        let equilibrium = compute_equilibrium_summary_3d(&f, &reactions_vec, dof_num, rel_residual, &p.inclined_transforms);
+        let equilibrium = compute_equilibrium_summary_3d(&f, &reactions, dof_num, rel_residual, &p.inclined_transforms);
 
         let mut results = AnalysisResults3D {
             displacements,
@@ -5494,18 +5494,12 @@ pub(crate) fn compute_quad_nodal_stresses(
 
 // ==================== Equilibrium Summary ====================
 
-/// Compute equilibrium summary for 3D from the assembled force vector.
-///
-/// Uses `assembled_f` and `reactions_vec` (the raw restrained-DOF reaction vector)
-/// with the DOF map to compute per-direction sums. This avoids double-counting
-/// from duplicate support entries.
-///
-/// When inclined supports are present, the reactions in `reactions_vec` are in the
-/// rotated local frame. The `inclined_transforms` are used to back-transform each
-/// inclined node's reaction contributions to global axes before summing.
+/// Support recovery already merges repeated restraints, transforms inclined
+/// reactions to global axes and includes spring forces. Use those same reactions
+/// for balance. The restrained partition alone excludes elastic supports.
 pub(super) fn compute_equilibrium_summary_3d(
     assembled_f: &[f64],
-    reactions_vec: &[f64],
+    reactions: &[Reaction3D],
     dof_num: &DofNumbering,
     rel_residual: f64,
     inclined_transforms: &[InclinedTransformData],
@@ -5513,19 +5507,14 @@ pub(super) fn compute_equilibrium_summary_3d(
     let inclined: Vec<_> = inclined_transforms.iter().flat_map(|it| it.dofs).collect();
     equilibrium_summary(
         assembled_f,
-        reactions_vec,
-        dof_num,
-        rel_residual,
-        inclined_transforms,
-        &inclined,
-        3,
-        6,
+        reactions.iter().map(|r| [r.fx, r.fy, r.fz, r.mx, r.my, r.mz]),
+        dof_num, rel_residual, inclined_transforms, &inclined, 3,
     )
 }
 
 pub(super) fn compute_equilibrium_summary_2d(
     assembled_f: &[f64],
-    reactions_vec: &[f64],
+    reactions: &[Reaction],
     dof_num: &DofNumbering,
     rel_residual: f64,
     inclined_transforms: &[InclinedTransformData2D],
@@ -5533,44 +5522,37 @@ pub(super) fn compute_equilibrium_summary_2d(
     let inclined: Vec<_> = inclined_transforms.iter().flat_map(|it| it.dofs).collect();
     equilibrium_summary(
         assembled_f,
-        reactions_vec,
-        dof_num,
-        rel_residual,
-        inclined_transforms,
-        &inclined,
-        2,
-        3,
+        reactions.iter().map(|r| [r.rx, r.rz, r.my]),
+        dof_num, rel_residual, inclined_transforms, &inclined, 2,
     )
 }
 
-fn equilibrium_summary<T: super::assembly::InclinedFrame>(
+fn equilibrium_summary<T: super::assembly::InclinedFrame, const N: usize>(
     assembled_f: &[f64],
-    reactions_vec: &[f64],
+    reactions: impl Iterator<Item = [f64; N]>,
     dof_num: &DofNumbering,
     rel_residual: f64,
     its: &[T],
     inclined: &[usize],
     translations: usize,
-    directions: usize,
 ) -> EquilibriumSummary {
     let mut f = assembled_f.to_vec();
     f.resize(dof_num.n_total, 0.0);
-    let mut reactions = vec![0.0; dof_num.n_total];
-    for (r, value) in reactions.iter_mut().skip(dof_num.n_free).zip(reactions_vec) {
-        *r = *value;
-    }
     for it in its {
         it.reverse(&mut f);
-        it.reverse(&mut reactions);
     }
-    let mut applied = vec![0.0; directions];
-    let mut rxn = vec![0.0; directions];
+    let mut rxn = vec![0.0; N];
+    for reaction in reactions {
+        for (sum, value) in rxn.iter_mut().zip(reaction) {
+            *sum += value;
+        }
+    }
+    let mut applied = vec![0.0; N];
     let mut applied_force_components = Vec::new();
     let inclined_set: std::collections::HashSet<_> = inclined.iter().copied().collect();
     for ((_, local), i) in dof_num.entries_by_dof() {
-        if local < directions {
+        if local < N {
             applied[local] += f[i];
-            rxn[local] += reactions[i];
         }
         if local < translations && !inclined_set.contains(&i) {
             applied_force_components.push(f[i]);
@@ -5648,6 +5630,33 @@ mod r3_summary_tests {
     use crate::solver::assembly::{InclinedTransformData, InclinedTransformData2D};
 
     #[test]
+    fn spring_reactions_do_not_hide_a_true_imbalance() {
+        let mut input: SolverInput3D = serde_json::from_str(include_str!("../../tests/fixtures/reaction-recovery-3d.json")).unwrap();
+        let (key, node) = input.supports.iter().map(|(k, s)| (k.clone(), s.node_id)).min().unwrap();
+        let support = input.supports.get_mut(&key).unwrap();
+        (support.rz, support.kz) = (false, Some(50_000.0));
+        let dofs = DofNumbering::build_3d(&input);
+        let uz = dofs.global_dof(node, 2).unwrap();
+        let mut f = vec![0.0; dofs.n_total];
+        f[uz] = -10.0;
+        let summary = |u: f64, residual: f64| {
+            let mut displacements = vec![0.0; dofs.n_total];
+            displacements[uz] = u;
+            let reactions = build_reactions_3d_inclined(
+                &crate::solver::reaction_recovery::ExpandedReactionModel3D::from_assembly(&input),
+                &dofs, &vec![0.0; dofs.n_total - dofs.n_free], &[], dofs.n_free, &displacements, &[],
+            );
+            compute_equilibrium_summary_3d(&f, &reactions, &dofs, residual, &[])
+        };
+        let balanced = summary(-10.0 / 50_000.0, 0.0);
+        assert!(balanced.equilibrium_ok && balanced.residual_ok, "{balanced:?}");
+        // A displacement 1 % off leaves 0.1 kN unbalanced and must still be reported.
+        let wrong = summary(-10.1 / 50_000.0, 1e-2);
+        assert!(!wrong.equilibrium_ok && !wrong.residual_ok, "{wrong:?}");
+        assert!((wrong.max_imbalance - 0.1).abs() < 1e-9, "{wrong:?}");
+    }
+
+    #[test]
     fn inclined_summary_preserves_other_node_loads() {
         let s: SolverInput = serde_json::from_str(include_str!("../../tests/fixtures/random-41-input.json")).unwrap();
         let dofs = DofNumbering::build_2d(&s);
@@ -5657,7 +5666,7 @@ mod r3_summary_tests {
             let mut f=vec![0.0;dofs.n_total];
             f[dofs.global_dof(1,0).unwrap()]=1000.0;
             f[ds[0]]=force;
-            let r=compute_equilibrium_summary_2d(&f,&vec![0.0;dofs.n_total-dofs.n_free],&dofs,0.0,std::slice::from_ref(&it));
+            let r=compute_equilibrium_summary_2d(&f,&[],&dofs,0.0,std::slice::from_ref(&it));
             assert_eq!(r.applied_force_sum[0],1000.0);
         }
         for plane in crate::metamorphic::planes::Plane::ALL {
@@ -5667,7 +5676,7 @@ mod r3_summary_tests {
             let it=InclinedTransformData {node_id:2,dofs:ds,r:[[0.0,1.0,0.0],[1.0,0.0,0.0],[0.0,0.0,-1.0]]};
             for force in [0.0,1e20] {
                 let mut f=vec![0.0;dofs.n_total]; f[dofs.global_dof(1,0).unwrap()]=1000.0;f[ds[0]]=force;
-                let r=compute_equilibrium_summary_3d(&f,&vec![0.0;dofs.n_total-dofs.n_free],&dofs,0.0,std::slice::from_ref(&it));
+                let r=compute_equilibrium_summary_3d(&f,&[],&dofs,0.0,std::slice::from_ref(&it));
                 assert_eq!(r.applied_force_sum[0],1000.0);
             }
         }

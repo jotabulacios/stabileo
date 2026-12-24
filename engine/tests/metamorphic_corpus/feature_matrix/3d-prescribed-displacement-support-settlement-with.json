@@ -237,7 +237,7 @@
       "rry": false,
       "rrz": false,
       "rw": null,
-      "rx": true,
+      "rx": false,
       "ry": true,
       "rz": true
     }

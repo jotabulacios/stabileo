@@ -1,0 +1,150 @@
+//! Prescribed support translations of the 3D co-rotational solve, ramped with the loads.
+//!
+//! At load factor λ every restrained DOF stands at λ times its prescribed value. Each increment
+//! opens with a tangent step from the last converged state, K_ff·Δu_f = R_f − K_fr·Δu_r, and
+//! moves the supports together with the free DOFs. Moving the supports alone first would
+//! stretch the members next to them by the whole step, and a rigid translation would start its
+//! Newton iteration from a large fictitious axial force.
+
+use super::super::convergence::EquilibriumMetric;
+use super::*;
+
+/// Residual, relative to the elastic force K_fr·u_r of the prescribed motion, that rounding the
+/// displacements alone leaves behind.
+const ROUND_OFF: f64 = 256.0 * f64::EPSILON;
+
+pub(super) struct SupportMotion {
+    /// Final displacement of each restrained DOF (global index minus `n_free`).
+    target: Vec<f64>,
+}
+
+impl SupportMotion {
+    /// `None` when no support moves, so that such a model is solved exactly as without this module.
+    pub(super) fn new(input: &SolverInput3D, dof_num: &DofNumbering) -> Option<Self> {
+        let target = crate::solver::linear::prescribed_displacements_3d(input, dof_num);
+        target.iter().any(|&v| v != 0.0).then_some(Self { target })
+    }
+
+    pub(super) fn at(&self, load_factor: f64) -> Vec<f64> {
+        self.target.iter().map(|u| load_factor * u).collect()
+    }
+
+    /// Error to compare with the tolerance.
+    ///
+    /// The applied load is the reference whenever there is one: the elastic force K_fr·u_r of
+    /// the motion can be orders of magnitude above every real force (a structure carried along
+    /// by its supports has none), and would accept a state that ignores the loads. Without
+    /// loads the reference is the largest force in the members that reach a free DOF. A
+    /// residual at the rounding level of the motion is zero.
+    pub(super) fn relative_error(
+        &self,
+        metric: &EquilibriumMetric,
+        residual: &[f64],
+        f_ext: &[f64],
+        load_factor: f64,
+        member_force: impl FnOnce() -> f64,
+    ) -> f64 {
+        let zero = vec![0.0; residual.len()];
+        if metric.relative_residual(residual, &zero, Some(load_factor), None) <= ROUND_OFF {
+            return 0.0;
+        }
+        if metric.free_norm(f_ext, None) > 0.0 {
+            return metric.relative_residual(residual, f_ext, None, None);
+        }
+        let unbalance = metric.free_norm(residual, None);
+        let reference = member_force();
+        if unbalance.is_finite() && reference.is_finite() && reference > 0.0 {
+            unbalance / reference
+        } else {
+            f64::INFINITY
+        }
+    }
+}
+
+/// Subtracts K_fr·`step` from the free residual. The tangent is the full dense matrix, or the
+/// lower triangle in triplets when `dense` is empty.
+pub(super) fn subtract_support_step(
+    r_f: &mut [f64],
+    step: &[f64],
+    dense: &[f64],
+    (rows, cols, values): (&[usize], &[usize], &[f64]),
+) {
+    let (nf, n) = (r_f.len(), r_f.len() + step.len());
+    if dense.is_empty() {
+        for ((&i, &j), &k) in rows.iter().zip(cols).zip(values) {
+            let (restrained, free) = (i.max(j), i.min(j));
+            if free < nf && restrained >= nf {
+                r_f[free] -= k * step[restrained - nf];
+            }
+        }
+    } else {
+        for (i, r) in r_f.iter_mut().enumerate() {
+            *r -= step.iter().enumerate().map(|(j, s)| dense[i * n + nf + j] * s).sum::<f64>();
+        }
+    }
+}
+
+/// Largest end force (moments over the member length) of the members that reach a free DOF.
+pub(super) fn largest_member_force(input: &SolverInput3D, dof_num: &DofNumbering, u: &[f64], left_hand: bool) -> f64 {
+    let coupled: std::collections::HashSet<usize> = crate::ordered::values(&input.elements)
+        .filter(|e| dof_num.element_dofs(e.node_i, e.node_j).iter().any(|&d| d < dof_num.n_free))
+        .map(|e| e.id)
+        .collect();
+    elastic_corotational_forces_3d(input, dof_num, u, left_hand)
+        .iter()
+        .filter(|f| coupled.contains(&f.element_id))
+        .flat_map(|f| {
+            let end = |n: f64, vy: f64, vz: f64, m: [f64; 3]| {
+                m.into_iter().fold(n.hypot(vy).hypot(vz), |norm, m| norm.hypot(m / f.length))
+            };
+            [
+                end(f.n_start, f.vy_start, f.vz_start, [f.mx_start, f.my_start, f.mz_start]),
+                end(f.n_end, f.vy_end, f.vz_end, [f.mx_end, f.my_end, f.mz_end]),
+            ]
+        })
+        .fold(0.0, f64::max)
+}
+
+/// Only translations along the global axes of rigidly restrained DOFs are prescribed; every
+/// other nonzero motion is refused by name.
+pub(super) fn refuse_unsupported_motion(input: &SolverInput3D) -> Result<(), String> {
+    let mut moving = None;
+    for (key, sup) in crate::ordered::entries(&input.supports) {
+        let nonzero = |v: Option<f64>| v.filter(|&v| v != 0.0);
+        let translations = [("dx", sup.dx), ("dy", sup.dy), ("dz", sup.dz)];
+        let rotations = [("drx", sup.drx), ("dry", sup.dry), ("drz", sup.drz)];
+        let refuse = |name: &str, why: &str| {
+            Err(format!(
+                "Corotational analysis does not support prescribed support displacements {why} (support {key}, node {}: {name})",
+                sup.node_id
+            ))
+        };
+        if let Some((name, _)) = rotations.into_iter().find(|&(_, v)| nonzero(v).is_some()) {
+            return refuse(name, "that are rotations: only translations are ramped");
+        }
+        let restrained = support_dofs_3d(sup);
+        for (i, (name, value)) in translations.into_iter().enumerate() {
+            let Some(value) = nonzero(value) else { continue };
+            if !value.is_finite() {
+                return refuse(name, "that are not finite");
+            }
+            if sup.is_inclined.unwrap_or(false) {
+                return refuse(name, "on inclined supports");
+            }
+            if !restrained[i].restrained {
+                return refuse(name, "in a direction the support does not restrain rigidly");
+            }
+            moving = Some(sup.node_id);
+        }
+    }
+    match moving {
+        Some(node) if !input.constraints.is_empty() => Err(format!(
+            "Corotational analysis does not support prescribed support displacements (support at node {node}) \
+             together with constraints (rigid links, diaphragms, EqualDOF, MPCs)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

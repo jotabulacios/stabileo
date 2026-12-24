@@ -13,12 +13,30 @@ fn endpoint_scale<const D: usize>(i: [f64; D], j: [f64; D], b: Option<f64>) -> O
         return None;
     }
     let alternate = delta.iter().fold(0.0_f64, |s, d| s.hypot(*d));
+    // Some platform hypot implementations round down just like sqrt(sum(d²)).
+    // For the adjacent float only, test which side of the midpoint the true
+    // length falls on. Sum the small product and addition errors separately.
+    let rounded_up = b == length.next_up() && {
+        let mut sum = 0.0_f64;
+        let mut correction = 0.0;
+        for d in delta {
+            let square = d * d;
+            let next = sum + square;
+            let from_square = next - sum;
+            correction += d.mul_add(d, -square)
+                + ((sum - (next - from_square)) + (square - from_square));
+            sum = next;
+        }
+        // midpoint² = length * b + (b - length)² / 4
+        let gap = b - length;
+        (-length).mul_add(b, sum) + correction > gap * gap * 0.25
+    };
     let coincides = (0..D).all(|k| i[k] + (delta[k] / length) * b == j[k]);
     let coordinate_rounding: f64 = (0..D).map(|k| {
         let cell = |x: f64| ((x.next_up() - x).min(x - x.next_down())) * 0.5;
         (delta[k] / length).abs() * (cell(i[k]) + cell(j[k]))
     }).sum();
-    (b == alternate || coincides || b - length < coordinate_rounding).then_some(b / length)
+    (b == alternate || rounded_up || coincides || b - length < coordinate_rounding).then_some(b / length)
 }
 
 pub fn canonical_interval(i: &[f64], j: &[f64], a: f64, b: f64) -> Result<[f64; 3], String> {

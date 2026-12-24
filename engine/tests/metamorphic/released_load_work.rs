@@ -1062,7 +1062,7 @@ fn inclined_supports_keep_single_fef_zero_work_and_refuse_real_moments() {
 fn assert_static_adapters_complete(dim: u64, model: &Value) {
     for name in entry_names().into_iter().chain(["linear (WASM typed path)","linear (dense reference)"]) {
         if name == "plastic collapse" || (dim == 3 && ["linear (WASM typed path)","linear (dense reference)"].contains(&name)) { continue; }
-        if name == "corotational" && model["loads"].as_array().unwrap().iter().any(|load| load["type"] == json!("thermal")) {
+        if dim == 2 && name == "corotational" && model["loads"].as_array().unwrap().iter().any(|load| load["type"] == json!("thermal")) {
             assert_eq!(native_references(dim,model)["corotational"]["error"],json!("Corotational analysis does not support thermal loads (member 1); it would solve the model without them. Remove them or use an analysis that supports them."));
             continue;
         }
@@ -1196,7 +1196,7 @@ fn oblique_truss_loads_solve_and_genuine_moments_refuse_across_static_entries() 
         let dim = c["dim"].as_u64().unwrap();
         assert_static_adapters_complete(dim,&c["model"]);
         for (path,reference) in c["references"].as_object().unwrap() {
-            if c["kind"] == json!("thermal") && path == "corotational" {
+            if dim == 2 && c["kind"] == json!("thermal") && path == "corotational" {
                 assert_eq!(reference["error"],json!("Corotational analysis does not support thermal loads (member 1); it would solve the model without them. Remove them or use an analysis that supports them."));
                 continue;
             }

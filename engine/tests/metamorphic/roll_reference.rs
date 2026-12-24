@@ -36,8 +36,12 @@ fn quaternion(v: V) -> Q {
     [(n / 2.0).cos(), v[0] * sinc, v[1] * sinc, v[2] * sinc]
 }
 fn rotate(q: Q, v: V) -> V {
-    let r = product(product(q, [0.0, v[0], v[1], v[2]]), conjugate(q));
-    [r[1], r[2], r[3]]
+    // Unit quaternion action, evaluated as a correction to v. Rotating a
+    // nearly unchanged axis via two products perturbs its leading digits
+    // before we recover a very small bending rotation from the difference.
+    let axis = [q[1], q[2], q[3]];
+    let t = scale(cross(axis, v), 2.0);
+    add(v, add(scale(t, q[0]), cross(axis, t)))
 }
 fn logarithm(q: Q) -> V {
     let q = if q[0] < 0.0 { q.map(|x| -x) } else { q };
