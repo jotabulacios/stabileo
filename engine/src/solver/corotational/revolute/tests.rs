@@ -306,6 +306,7 @@ fn what_is_not_solved_is_refused_by_name() {
 }
 
 mod mixed;
+mod springs;
 
 #[test]
 fn a_long_jointed_line_transmits_the_prescribed_axial_extension() {

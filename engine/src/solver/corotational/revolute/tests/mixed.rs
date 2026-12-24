@@ -7,14 +7,14 @@ const N: usize = 4;
 
 /// Three pipes of two legs each, every leg in `N` members. Nodes are numbered along the line, so
 /// each joint is made of the last node of a pipe and the first of the next.
-struct Line {
-    input: SolverInput3D,
+pub(super) struct Line {
+    pub(super) input: SolverInput3D,
     points: Vec<V3>,
     /// First and last node of each pipe.
     pipes: [[usize; 2]; 3],
 }
 
-fn line(path: [V3; 7], settle: V3, loads: &[(usize, V3, V3)]) -> Line {
+pub(super) fn line(path: [V3; 7], settle: V3, loads: &[(usize, V3, V3)]) -> Line {
     let (mut nodes, mut elements) = (serde_json::Map::new(), serde_json::Map::new());
     let mut points: Vec<V3> = Vec::new();
     let mut pipes = [[0; 2]; 3];
@@ -46,28 +46,28 @@ fn line(path: [V3; 7], settle: V3, loads: &[(usize, V3, V3)]) -> Line {
 }
 
 impl Line {
-    fn hinge(&self, axis: V3) -> RevoluteJoint3D {
+    pub(super) fn hinge(&self, axis: V3) -> RevoluteJoint3D {
         RevoluteJoint3D { master_node: self.pipes[1][1], slave_node: self.pipes[2][0], axis }
     }
 
-    fn solve(&self, axis: V3) -> RevoluteResult3D {
+    pub(super) fn solve(&self, axis: V3) -> RevoluteResult3D {
         solve_corotational_3d_revolute(&self.input, &[self.hinge(axis)], 200, 1e-9, 10).unwrap()
     }
 }
 
 /// Force the ball exerts on its slave node.
-fn ball_force(forces: &[crate::types::ConstraintForce], slave: usize) -> V3 {
+pub(super) fn ball_force(forces: &[crate::types::ConstraintForce], slave: usize) -> V3 {
     assert!(forces.iter().all(|f| f.node_id == slave), "{forces:?}");
     ["ux", "uy", "uz"].map(|dof| forces.iter().find(|f| f.dof == dof).map_or(0.0, |f| f.force))
 }
 
 // Nodes 9|10 are the ball, 18|19 the revolute; 14 is the bend of pipe B.
-const PATH: [V3; 7] = [
+pub(super) const PATH: [V3; 7] = [
     [0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 3.0, 0.0], [3.0, 6.0, 1.0], [6.0, 7.0, 2.0], [9.0, 7.0, 0.0], [9.0, 3.0, 0.0],
 ];
-const HINGE: V3 = [0.4, 0.3, 0.9];
-const SETTLE: V3 = [0.05, -0.08, 0.1];
-const LOADS: [(usize, V3, V3); 4] = [
+pub(super) const HINGE: V3 = [0.4, 0.3, 0.9];
+pub(super) const SETTLE: V3 = [0.05, -0.08, 0.1];
+pub(super) const LOADS: [(usize, V3, V3); 4] = [
     (9, [100.0, 50.0, -300.0], [0.0; 3]),
     (10, [40.0, 0.0, -100.0], [60.0, -30.0, 50.0]),
     (14, [150.0, 200.0, -400.0], [40.0, 50.0, -30.0]),
@@ -144,7 +144,7 @@ fn the_mixed_answer_turns_with_the_model() {
     assert!((r.joints[0].turn - s.joints[0].turn).abs() < 1e-7);
 }
 
-fn straight_path() -> [V3; 7] {
+pub(super) fn straight_path() -> [V3; 7] {
     [0, 1, 2, 3, 4, 5, 6].map(|i| [i as f64, 0.0, 0.0])
 }
 

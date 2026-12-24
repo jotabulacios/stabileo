@@ -28,6 +28,14 @@
 //! m_s = 0. It is exact for finite rotations, because the tie has no arm and couples no
 //! rotation, and its translations are eliminated together with those of the revolute joints.
 //!
+//! Either node of a joint may also stand on grounded rotational springs. As at every other node,
+//! the moment on the node about global axis i is −k_i·ψ_i, with ψ the total rotation vector of
+//! that node. It is an external action: it enters the equations above with the members' moments
+//! and is reported in the reactions, not in the moment of the joint. Its tangent keeps k_i alone,
+//! which leaves the residual exact; the stability check sees the spring through that same k_i, not
+//! through the variation of ψ with the spin, which differs from it by terms of order ψ. ψ is
+//! unique only below half a turn, so larger turns of a node on springs are refused.
+//!
 //! The members are those of [`solve_corotational_3d`], with the limits of their formulation.
 
 use super::super::convergence::EquilibriumMetric;
@@ -274,7 +282,27 @@ fn ball_pairs(constraints: &[Constraint]) -> Result<Vec<[usize; 2]>, String> {
     }).collect()
 }
 
-/// Both kinds of joint take two coincident frame nodes, unsupported and used by no other joint.
+/// Why `support` cannot stand at a joint: it does more than resist rotation elastically.
+fn beyond_rotational_springs(support: &SolverSupport3D) -> Option<&'static str> {
+    let s = support;
+    let acts = |values: &[Option<f64>]| values.iter().flatten().any(|&v| v != 0.0);
+    if s.rx || s.ry || s.rz || acts(&[s.kx, s.ky, s.kz]) {
+        Some("restrains translation")
+    } else if s.rrx || s.rry || s.rrz {
+        Some("restrains rotation rigidly")
+    } else if s.rw.unwrap_or(false) || acts(&[s.kw]) {
+        Some("restrains warping")
+    } else if acts(&[s.dx, s.dy, s.dz, s.drx, s.dry, s.drz]) {
+        Some("prescribes a movement")
+    } else if [s.krx, s.kry, s.krz].iter().flatten().any(|k| !k.is_finite() || *k < 0.0) {
+        Some("has a rotational spring that is negative or not finite")
+    } else {
+        None
+    }
+}
+
+/// Both kinds of joint take two coincident frame nodes, used by no other joint and supported by
+/// grounded rotational springs at most.
 fn checked_joints(
     input: &SolverInput3D, joints: &[RevoluteJoint3D], balls: &[[usize; 2]], dof_num: &DofNumbering,
 ) -> Result<(Vec<Joint>, Vec<Ball>), String> {
@@ -296,8 +324,13 @@ fn checked_joints(
             if !used.insert(node) {
                 return refuse(format!("uses node {node} more than once: each node belongs to one joint"));
             }
-            if input.supports.values().any(|s| s.node_id == node) {
-                return refuse(format!("is at node {node}, which has a support"));
+            if let Some(why) = crate::ordered::values(&input.supports)
+                .filter(|s| s.node_id == node)
+                .find_map(beyond_rotational_springs)
+            {
+                return refuse(format!(
+                    "is at node {node}, whose support {why}: only grounded rotational springs may stand at a joint"
+                ));
             }
         }
         let [m, s] = pair.map(|n| nodes[&n]);
@@ -348,11 +381,17 @@ fn checked_joints(
 /// translations are ramped together over `n_increments` and mean what they mean in
 /// [`solve_corotational_3d`]; loads keep their global direction. `tolerance` applies as given.
 ///
+/// The nodes of both kinds of joint may have grounded rotational springs `krx`, `kry` and `krz`
+/// about the global axes, on either node or on both. The reactions report their moments on each
+/// node; the `moment` of a [`RevoluteState3D`] is what the hinge alone transmits.
+///
 /// Refused with an error, never approximated:
-/// - no joints; joints whose nodes are missing, apart, supported, reused or without a frame;
-///   a zero or non-finite axis;
-/// - ball joints whose nodes are missing, apart, supported, without a frame, or used by any
-///   other joint of either kind, so three pipes cannot share one ball;
+/// - no joints; joints whose nodes are missing, apart, reused or without a frame; a zero or
+///   non-finite axis;
+/// - ball joints whose nodes are missing, apart, without a frame, or used by any other joint of
+///   either kind, so three pipes cannot share one ball;
+/// - a support at a joint node that is not made of rotational springs alone, and a joint node on
+///   such springs that has turned by half a turn or more at a converged increment;
 /// - any other entry in `constraints`, any connector, and inclined supports;
 /// - everything [`solve_corotational_3d`] refuses;
 /// - mechanisms and unstable states: the condensed tangent must be positive definite in the
@@ -414,6 +453,16 @@ pub fn solve_corotational_3d_revolute(
     let f_total = assembly::assemble_load_vector_3d_dense(input, &external_loads_3d(input), &dof_num, &[]);
     let thermal_force = thermal_force_scale(input);
     let motion = prescribed_motion::SupportMotion::new(input, &dof_num);
+
+    let sprung: Vec<(usize, [usize; 3])> = joints.iter().flat_map(|j| [j.master_node, j.slave_node])
+        .chain(ball_pairs.iter().flatten().copied())
+        .filter(|&node| input.supports.values()
+            .any(|s| s.node_id == node && [s.krx, s.kry, s.krz].iter().flatten().any(|&k| k > 0.0)))
+        .filter_map(|node| {
+            let d = [3, 4, 5].map(|k| dof_num.global_dof(node, k));
+            Some((node, [d[0]?, d[1]?, d[2]?]))
+        })
+        .collect();
 
     // Nodes free to turn every way compose their rotations. Where a support holds some
     // components, the others are updated as they are in `solve_corotational_3d`.
@@ -542,6 +591,16 @@ pub fn solve_corotational_3d_revolute(
                 "Co-rotational 3D with revolute joints did not converge at load factor {load_factor} \
                  (last converged {converged_factor}); use more load increments or iterations"
             ));
+        }
+        for &(node, dofs) in &sprung {
+            let psi = dofs.map(|d| u[d]);
+            let angle = dot(psi, psi).sqrt();
+            if angle >= std::f64::consts::PI {
+                return Err(format!(
+                    "Co-rotational 3D with revolute joints: joint node {node} has turned {angle:.3} rad at load factor \
+                     {load_factor}; its grounded rotational springs are defined only below half a turn"
+                ));
+            }
         }
         naturals = on_one_branch_3d(input, &dof_num, (&u_converged, &naturals), &u, left_hand)?;
         u_converged.copy_from_slice(&u);
