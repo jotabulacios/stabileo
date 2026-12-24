@@ -5,6 +5,10 @@
 //! moves the supports together with the free DOFs. Moving the supports alone first would
 //! stretch the members next to them by the whole step, and a rigid translation would start its
 //! Newton iteration from a large fictitious axial force.
+//!
+//! EqualDOF ties between free translations of nodes that no support moves may coexist with the
+//! motion. They are homogeneous, u_f = C·u_i, and C has no part in the restrained DOFs, so the
+//! step above is projected whole: Cᵀ·K_ff·C·Δu_i = Cᵀ·(R_f − K_fr·Δu_r).
 
 use super::super::convergence::EquilibriumMetric;
 use super::*;
@@ -35,23 +39,25 @@ impl SupportMotion {
     /// the motion can be orders of magnitude above every real force (a structure carried along
     /// by its supports has none), and would accept a state that ignores the loads. Without
     /// loads the reference is the largest force in the members that reach a free DOF. A
-    /// residual at the rounding level of the motion is zero.
+    /// residual at the rounding level of the motion is zero. With ties, forces are measured on
+    /// the independent DOFs, where the forces the ties carry cancel.
     pub(super) fn relative_error(
         &self,
         metric: &EquilibriumMetric,
         residual: &[f64],
         f_ext: &[f64],
         load_factor: f64,
+        cs: Option<&FreeConstraintSystem>,
         member_force: impl FnOnce() -> f64,
     ) -> f64 {
         let zero = vec![0.0; residual.len()];
-        if metric.relative_residual(residual, &zero, Some(load_factor), None) <= ROUND_OFF {
+        if metric.relative_residual(residual, &zero, Some(load_factor), cs) <= ROUND_OFF {
             return 0.0;
         }
-        if metric.free_norm(f_ext, None) > 0.0 {
-            return metric.relative_residual(residual, f_ext, None, None);
+        if metric.free_norm(f_ext, cs) > 0.0 {
+            return metric.relative_residual(residual, f_ext, None, cs);
         }
-        let unbalance = metric.free_norm(residual, None);
+        let unbalance = metric.free_norm(residual, cs);
         let reference = member_force();
         if unbalance.is_finite() && reference.is_finite() && reference > 0.0 {
             unbalance / reference
@@ -106,9 +112,9 @@ pub(super) fn largest_member_force(input: &SolverInput3D, dof_num: &DofNumbering
 }
 
 /// Only translations along the global axes of rigidly restrained DOFs are prescribed; every
-/// other nonzero motion is refused by name.
+/// other nonzero motion is refused by name, and so are the constraints it cannot coexist with.
 pub(super) fn refuse_unsupported_motion(input: &SolverInput3D) -> Result<(), String> {
-    let mut moving = None;
+    let mut moving = std::collections::BTreeSet::new();
     for (key, sup) in crate::ordered::entries(&input.supports) {
         let nonzero = |v: Option<f64>| v.filter(|&v| v != 0.0);
         let translations = [("dx", sup.dx), ("dy", sup.dy), ("dz", sup.dz)];
@@ -134,17 +140,72 @@ pub(super) fn refuse_unsupported_motion(input: &SolverInput3D) -> Result<(), Str
             if !restrained[i].restrained {
                 return refuse(name, "in a direction the support does not restrain rigidly");
             }
-            moving = Some(sup.node_id);
+            moving.insert(sup.node_id);
         }
     }
-    match moving {
-        Some(node) if !input.constraints.is_empty() => Err(format!(
-            "Corotational analysis does not support prescribed support displacements (support at node {node}) \
-             together with constraints (rigid links, diaphragms, EqualDOF, MPCs)"
-        )),
-        _ => Ok(()),
+    if moving.is_empty() {
+        return Ok(());
     }
+    refuse_unsupported_ties(input, &moving)
+}
+
+/// Next to a moving support, only EqualDOF ties between free global translations of nodes that
+/// no support moves are solved. Each tied axis may follow one master only: the transform keeps
+/// the last of several equations and would drop the others without a word.
+fn refuse_unsupported_ties(input: &SolverInput3D, moving: &std::collections::BTreeSet<usize>) -> Result<(), String> {
+    // Master node of each tied (slave node, DOF).
+    let mut masters = std::collections::HashMap::new();
+    for (index, constraint) in input.constraints.iter().enumerate() {
+        let refuse = |why: String| {
+            Err(format!(
+                "Corotational analysis does not support prescribed support displacements (support at node {}) \
+                 together with constraints other than EqualDOF ties between free translations of other nodes: \
+                 constraint {index} {why}",
+                moving.first().copied().unwrap_or_default()
+            ))
+        };
+        let Constraint::EqualDOF(tie) = constraint else {
+            return refuse("is a rigid link, diaphragm, eccentric connection or MPC".into());
+        };
+        if tie.master_node == tie.slave_node {
+            return refuse(format!("ties node {} to itself", tie.slave_node));
+        }
+        if let Some(&dof) = tie.dofs.iter().find(|&&dof| dof > 2) {
+            return refuse(format!("ties DOF {dof}, which is not a translation"));
+        }
+        for node in [tie.master_node, tie.slave_node] {
+            if moving.contains(&node) {
+                return refuse(format!("ties node {node}, which a support moves"));
+            }
+            for sup in crate::ordered::values(&input.supports).filter(|s| s.node_id == node) {
+                if sup.is_inclined.unwrap_or(false) {
+                    return refuse(format!("ties node {node}, which has an inclined support"));
+                }
+                let held = support_dofs_3d(sup);
+                if let Some(&dof) = tie.dofs.iter().find(|&&dof| held[dof].restrained) {
+                    return refuse(format!("ties DOF {dof} of node {node}, which a support restrains"));
+                }
+            }
+        }
+        for &dof in &tie.dofs {
+            if masters.insert((tie.slave_node, dof), tie.master_node).is_some() {
+                return refuse(format!("ties DOF {dof} of node {}, which already follows another node", tie.slave_node));
+            }
+            // Every slave has one master, so a ring closed by this tie leads back to its slave.
+            let mut node = tie.master_node;
+            while let Some(&next) = masters.get(&(node, dof)) {
+                if next == tie.slave_node {
+                    return refuse(format!("closes a ring of ties on DOF {dof} of node {next}"));
+                }
+                node = next;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tie_tests;

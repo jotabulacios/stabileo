@@ -1714,6 +1714,7 @@ fn checked_corotational_frames_3d(input: &SolverInput3D) -> Result<SolverInput3D
 /// - Updated Lagrangian with geometric stiffness for frame elements
 /// - Incremental-iterative loading with Newton-Raphson inner loops
 /// - Prescribed support translations along the global axes, ramped with the loads
+///   (next to them, only EqualDOF ties between free translations of other nodes)
 ///
 /// References:
 ///   - Crisfield, "Non-linear Finite Element Analysis of Solids and Structures" Vol 1&2
@@ -1868,7 +1869,7 @@ pub fn solve_corotational_3d(
                     metric.residual_against(&residual, load_factor * thermal_force, cs.as_ref())
                 }
                 None => metric.relative_residual(&residual, &f_ext, None, cs.as_ref()),
-                Some(motion) => motion.relative_error(&metric, &residual, &f_ext, load_factor, || {
+                Some(motion) => motion.relative_error(&metric, &residual, &f_ext, load_factor, cs.as_ref(), || {
                     prescribed_motion::largest_member_force(input, &dof_num, &u_geom, left_hand)
                 }),
             };
