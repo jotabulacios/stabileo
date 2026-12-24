@@ -304,3 +304,5 @@ fn what_is_not_solved_is_refused_by_name() {
     assert!(solve_corotational_3d_revolute(&m.input, &[m.joint(y)], 50, 1e-9, 1).unwrap().solution.converged);
     assert!(solve_corotational_3d_revolute(&m.input, &[m.joint(y)], 1, 1e-9, 1).is_err());
 }
+
+mod mixed;

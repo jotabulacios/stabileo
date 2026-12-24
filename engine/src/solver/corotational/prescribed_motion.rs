@@ -6,6 +6,9 @@
 //! stretch the members next to them by the whole step, and a rigid translation would start its
 //! Newton iteration from a large fictitious axial force.
 //!
+//! [`solve_corotational_3d_curved`] adds a bow b to that path: u(λ) = λ·d + 4λ(1−λ)·b. It is the
+//! midpoint offset from the straight path and vanishes at both ends.
+//!
 //! EqualDOF ties between free translations of nodes that no support moves may coexist with the
 //! motion. They are homogeneous, u_f = C·u_i, and C has no part in the restrained DOFs, so the
 //! step above is projected whole: Cᵀ·K_ff·C·Δu_i = Cᵀ·(R_f − K_fr·Δu_r).
@@ -17,20 +20,53 @@ use super::*;
 /// displacements alone leaves behind.
 const ROUND_OFF: f64 = 256.0 * f64::EPSILON;
 
+/// Midpoint offset (m) of the path of each node along the global axes.
+pub(super) type Bow = std::collections::BTreeMap<usize, [f64; 3]>;
+
 pub(super) struct SupportMotion {
     /// Final displacement of each restrained DOF (global index minus `n_free`).
     target: Vec<f64>,
+    /// Midpoint offset of each restrained DOF, or empty when every path is straight.
+    bow: Vec<f64>,
 }
 
 impl SupportMotion {
     /// `None` when no support moves, so that such a model is solved exactly as without this module.
     pub(super) fn new(input: &SolverInput3D, dof_num: &DofNumbering) -> Option<Self> {
         let target = crate::solver::linear::prescribed_displacements_3d(input, dof_num);
-        target.iter().any(|&v| v != 0.0).then_some(Self { target })
+        target.iter().any(|&v| v != 0.0).then_some(Self { target, bow: Vec::new() })
+    }
+
+    /// As [`Self::new`], along the bowed path. `bow` must have passed [`refuse_unsupported_path`].
+    pub(super) fn along(input: &SolverInput3D, dof_num: &DofNumbering, bow: &Bow) -> Option<Self> {
+        if is_straight(bow) {
+            return Self::new(input, dof_num);
+        }
+        let target = crate::solver::linear::prescribed_displacements_3d(input, dof_num);
+        let mut offsets = vec![0.0; target.len()];
+        for (&node, offset) in bow {
+            for (axis, &value) in offset.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+                let dof = dof_num.global_dof(node, axis).expect("checked bow");
+                offsets[dof - dof_num.n_free] = value;
+            }
+        }
+        Some(Self { target, bow: offsets })
     }
 
     pub(super) fn at(&self, load_factor: f64) -> Vec<f64> {
-        self.target.iter().map(|u| load_factor * u).collect()
+        let mut at: Vec<f64> = self.target.iter().map(|u| load_factor * u).collect();
+        // Zero at λ = 1, so the supports land on the target exactly.
+        let share = 4.0 * load_factor * (1.0 - load_factor);
+        for (u, b) in at.iter_mut().zip(&self.bow) {
+            *u += share * b;
+        }
+        at
+    }
+
+    /// Displacements whose elastic force sets the rounding level of the motion, when they are
+    /// not the final ones: a path that returns to its start has no final displacement.
+    pub(super) fn rounding_state(&self) -> Option<&[f64]> {
+        (!self.bow.is_empty() && self.target.iter().all(|&v| v == 0.0)).then_some(self.bow.as_slice())
     }
 
     /// Error to compare with the tolerance.
@@ -114,7 +150,47 @@ pub(super) fn largest_member_force(input: &SolverInput3D, dof_num: &DofNumbering
 /// Only translations along the global axes of rigidly restrained DOFs are prescribed; every
 /// other nonzero motion is refused by name, and so are the constraints it cannot coexist with.
 pub(super) fn refuse_unsupported_motion(input: &SolverInput3D) -> Result<(), String> {
-    let mut moving = std::collections::BTreeSet::new();
+    refuse_unsupported_path(input, &Bow::new())
+}
+
+pub(super) fn is_straight(bow: &Bow) -> bool {
+    bow.values().flatten().all(|&v| v == 0.0)
+}
+
+/// Every node of the bow must exist and every offset must be finite. A nonzero offset needs a
+/// translation that a support holds rigidly along that global axis; its final value may be zero.
+fn refuse_unsupported_bow(input: &SolverInput3D, bow: &Bow) -> Result<(), String> {
+    for (&node, offset) in bow {
+        let refuse = |why: String| Err(format!("Invalid support path bow at node {node}: {why}"));
+        if !input.nodes.values().any(|n| n.id == node) {
+            return refuse("the model has no such node".into());
+        }
+        for (axis, value) in ["x", "y", "z"].into_iter().zip(offset) {
+            if !value.is_finite() {
+                return refuse(format!("the offset along {axis} is not finite"));
+            }
+        }
+        if offset.iter().all(|&v| v == 0.0) {
+            continue;
+        }
+        let supports = || input.supports.values().filter(|s| s.node_id == node);
+        if supports().any(|s| s.is_inclined.unwrap_or(false)) {
+            return refuse("its support is inclined".into());
+        }
+        for (i, axis) in ["x", "y", "z"].into_iter().enumerate() {
+            if offset[i] != 0.0 && !supports().any(|s| support_dofs_3d(s)[i].restrained) {
+                return refuse(format!("no support restrains it rigidly along {axis}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`refuse_unsupported_motion`] for a path with a bow; nodes that only bow are moving too.
+pub(super) fn refuse_unsupported_path(input: &SolverInput3D, bow: &Bow) -> Result<(), String> {
+    refuse_unsupported_bow(input, bow)?;
+    let mut moving: std::collections::BTreeSet<usize> =
+        bow.iter().filter(|(_, b)| b.iter().any(|&v| v != 0.0)).map(|(&node, _)| node).collect();
     for (key, sup) in crate::ordered::entries(&input.supports) {
         let nonzero = |v: Option<f64>| v.filter(|&v| v != 0.0);
         let translations = [("dx", sup.dx), ("dy", sup.dy), ("dz", sup.dz)];
@@ -209,3 +285,6 @@ mod tests;
 
 #[cfg(test)]
 mod tie_tests;
+
+#[cfg(test)]
+mod curved_tests;

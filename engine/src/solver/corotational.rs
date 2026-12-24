@@ -1728,6 +1728,52 @@ pub fn solve_corotational_3d(
     n_increments: usize,
     modified_nr: bool,
 ) -> Result<CorotationalResult3D, String> {
+    solve_corotational_3d_along(input, max_iter, tolerance, n_increments, modified_nr, &Default::default())
+}
+
+/// [`solve_corotational_3d`] with prescribed translations that follow a parabola instead of a
+/// straight line.
+///
+/// `bow_m` gives, by node id, the offset (m, global X, Y, Z) of the path from its chord at half
+/// the load factor. At load factor t a support with final displacement `d` stands at
+/// `t·d + 4t(1−t)·bow`, and at `d` exactly for t = 1. An axis may bow and end at zero. Loads and
+/// temperature are ramped linearly as before, and `tolerance` applies as given.
+///
+/// For a support carried by a turn R(θ) about a fixed point, at arm p from it, the bow
+/// `R(θ/2)·p − p − d/2` passes through the arc at half the turn.
+///
+/// Only the complete solution is returned. Refused with an error:
+/// - a node that is not in the model, or an offset that is not finite;
+/// - an offset on an axis that no support restrains rigidly, or at an inclined support;
+/// - a nonzero bow with fewer than two increments, which would never leave the chord;
+/// - a ramp that does not converge up to load factor 1;
+/// - everything [`solve_corotational_3d`] refuses. Nodes that bow count as moved by a support.
+pub fn solve_corotational_3d_curved(
+    input: &SolverInput3D,
+    max_iter: usize,
+    tolerance: f64,
+    n_increments: usize,
+    modified_nr: bool,
+    bow_m: &std::collections::BTreeMap<usize, [f64; 3]>,
+) -> Result<CorotationalResult3D, String> {
+    let result = solve_corotational_3d_along(input, max_iter, tolerance, n_increments, modified_nr, bow_m)?;
+    if !result.converged || result.load_factor != 1.0 {
+        return Err(format!(
+            "Corotational analysis along a curved support path did not converge: last converged load factor {} after {} iterations",
+            result.load_factor, result.iterations
+        ));
+    }
+    Ok(result)
+}
+
+fn solve_corotational_3d_along(
+    input: &SolverInput3D,
+    max_iter: usize,
+    tolerance: f64,
+    n_increments: usize,
+    modified_nr: bool,
+    bow: &prescribed_motion::Bow,
+) -> Result<CorotationalResult3D, String> {
     let canonical_input = super::member_loads::space_input(input);
     let input = canonical_input.as_ref();
 
@@ -1759,7 +1805,10 @@ pub fn solve_corotational_3d(
         return Err("Corotational 3D solver does not support shell elements. \
             Use the linear solver for models with plates, quads, or shells.".into());
     }
-    prescribed_motion::refuse_unsupported_motion(input)?;
+    prescribed_motion::refuse_unsupported_path(input, bow)?;
+    if n_increments < 2 && !prescribed_motion::is_straight(bow) {
+        return Err("A curved support path needs at least 2 load increments".into());
+    }
     super::feature_gates::refuse_3d(input, "Corotational analysis", &[
         // The 3D co-rotational element has no warping DOF.
         super::feature_gates::Feature::Warping,
@@ -1780,7 +1829,10 @@ pub fn solve_corotational_3d(
     // Build constraint system (if constraints present)
     let cs = FreeConstraintSystem::build_3d(&input, &dof_num)?;
     super::stability::refuse_axial_tips_3d(input, &dof_num, cs.as_ref(), std::iter::empty())?;
-    let metric = super::convergence::EquilibriumMetric::for_3d(input, &dof_num, cs.as_ref())?;
+    let motion = prescribed_motion::SupportMotion::along(input, &dof_num, bow);
+    let metric = super::convergence::EquilibriumMetric::for_3d_with_state(
+        input, &dof_num, cs.as_ref(), motion.as_ref().and_then(|m| m.rounding_state()), &[],
+    )?;
     let ns = cs.as_ref().map_or(nf, |c| c.n_free_indep);
 
     // Only the free block is needed for the initial rank check. In particular
@@ -1811,7 +1863,6 @@ pub fn solve_corotational_3d(
         0.0
     };
     let has_releases = super::stability::has_member_releases_3d(input);
-    let motion = prescribed_motion::SupportMotion::new(input, &dof_num);
 
     let mut u_full = vec![0.0; n];
     let mut total_iterations = 0;

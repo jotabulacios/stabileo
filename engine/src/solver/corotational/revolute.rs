@@ -23,6 +23,11 @@
 //! rounding, and a step is accepted on the residual of these equations alone, under the
 //! caller's tolerance. The tangent only decides how fast that state is reached.
 //!
+//! Next to revolute joints, an EqualDOF constraint on the three translations of two coincident
+//! nodes is a ball joint: u_s = u_m with every rotation free, hence f_m + f_s = 0, m_m = 0 and
+//! m_s = 0. It is exact for finite rotations, because the tie has no arm and couples no
+//! rotation, and its translations are eliminated together with those of the revolute joints.
+//!
 //! The members are those of [`solve_corotational_3d`], with the limits of their formulation.
 
 use super::super::convergence::EquilibriumMetric;
@@ -59,8 +64,8 @@ pub struct RevoluteState3D {
 
 #[derive(Debug, Clone)]
 pub struct RevoluteResult3D {
-    /// Always converged at the full load. Joint forces are in `joints`, not in
-    /// `results.constraint_forces`.
+    /// Always converged at the full load. Revolute joint forces are in `joints`; those of ball
+    /// joints are in `results.constraint_forces`, as the force on the slave node (kN, global).
     pub solution: CorotationalResult3D,
     /// One state per joint, in input order.
     pub joints: Vec<RevoluteState3D>,
@@ -91,6 +96,12 @@ fn composed(left: [f64; 3], right: [f64; 3], near: [f64; 3]) -> [f64; 3] {
     if turns == 0.0 { v } else { axis.map(|c| c * (angle + std::f64::consts::TAU * turns)) }
 }
 
+/// Free translations of the two nodes of a ball joint.
+struct Ball {
+    master: [usize; 3],
+    slave: [usize; 3],
+}
+
 struct Joint {
     /// Global DOFs of the two nodes, translations first.
     master: [usize; 6],
@@ -113,13 +124,20 @@ struct Condensation {
 }
 
 impl Condensation {
-    fn new(joints: &[Joint], axes: &[[f64; 3]], nf: usize) -> Self {
-        let slaves: std::collections::HashSet<usize> = joints.iter().flat_map(|j| j.slave).collect();
+    fn new(joints: &[Joint], balls: &[Ball], axes: &[[f64; 3]], nf: usize) -> Self {
+        let slaves: std::collections::HashSet<usize> = joints.iter().flat_map(|j| j.slave)
+            .chain(balls.iter().flat_map(|b| b.slave))
+            .collect();
         let mut rows = vec![Vec::new(); nf];
         let mut n = 0;
         for (_, row) in rows.iter_mut().enumerate().filter(|(dof, _)| !slaves.contains(dof)) {
             *row = vec![(n, 1.0)];
             n += 1;
+        }
+        for ball in balls {
+            for k in 0..3 {
+                rows[ball.slave[k]] = rows[ball.master[k]].clone();
+            }
         }
         for (joint, axis) in joints.iter().zip(axes) {
             for k in 0..6 {
@@ -181,8 +199,14 @@ impl Condensation {
 
 /// The free residual or load with the forces the joints carry cancelled, still one entry per DOF
 /// so that the equilibrium metric weighs moments against forces as it always does.
-fn balanced(full: &[f64], joints: &[Joint], axes: &[[f64; 3]]) -> Vec<f64> {
+fn balanced(full: &[f64], joints: &[Joint], balls: &[Ball], axes: &[[f64; 3]]) -> Vec<f64> {
     let mut out = full.to_vec();
+    for ball in balls {
+        for k in 0..3 {
+            out[ball.master[k]] += full[ball.slave[k]];
+            out[ball.slave[k]] = 0.0;
+        }
+    }
     for (joint, axis) in joints.iter().zip(axes) {
         for k in 0..6 {
             out[joint.master[k]] += full[joint.slave[k]];
@@ -213,16 +237,37 @@ fn refuse_unstable(k: &[f64], n: usize, state: &str) -> Result<(), String> {
     }
 }
 
-fn checked_joints(input: &SolverInput3D, joints: &[RevoluteJoint3D], dof_num: &DofNumbering) -> Result<Vec<Joint>, String> {
+/// Node pairs of the ball joints that `constraints` describe; anything else is refused.
+fn ball_pairs(constraints: &[Constraint]) -> Result<Vec<[usize; 2]>, String> {
+    constraints.iter().enumerate().map(|(index, constraint)| {
+        let refuse = |why: String| Err(format!(
+            "Revolute joints are solved together with no constraints other than ball joints (EqualDOF on the \
+             translations 0, 1 and 2 of two coincident nodes): constraint {index} {why}"
+        ));
+        let Constraint::EqualDOF(tie) = constraint else {
+            return refuse("is a rigid link, diaphragm, eccentric connection or MPC".into());
+        };
+        let mut dofs = tie.dofs.clone();
+        dofs.sort_unstable();
+        if dofs != [0, 1, 2] {
+            return refuse(format!("ties DOFs {:?}", tie.dofs));
+        }
+        Ok([tie.master_node, tie.slave_node])
+    }).collect()
+}
+
+/// Both kinds of joint take two coincident frame nodes, unsupported and used by no other joint.
+fn checked_joints(
+    input: &SolverInput3D, joints: &[RevoluteJoint3D], balls: &[[usize; 2]], dof_num: &DofNumbering,
+) -> Result<(Vec<Joint>, Vec<Ball>), String> {
     let nodes = input.nodes_by_id();
     let framed: std::collections::HashSet<usize> = crate::ordered::values(&input.elements)
         .filter(|e| e.elem_type == "frame")
         .flat_map(|e| [e.node_i, e.node_j])
         .collect();
     let mut used = std::collections::HashSet::new();
-    joints.iter().enumerate().map(|(index, joint)| {
-        let refuse = |why: String| Err(format!("Revolute joint {index} {why}"));
-        let pair = [joint.master_node, joint.slave_node];
+    let mut check_pair = |name: &str, pair: [usize; 2]| {
+        let refuse = |why: String| Err(format!("{name} {why}"));
         for node in pair {
             if !nodes.contains_key(&node) {
                 return refuse(format!("refers to node {node}, which does not exist"));
@@ -241,40 +286,60 @@ fn checked_joints(input: &SolverInput3D, joints: &[RevoluteJoint3D], dof_num: &D
         if (m.x, m.y, m.z) != (s.x, s.y, s.z) {
             return refuse(format!("joins nodes {} and {}, which do not coincide", pair[0], pair[1]));
         }
+        Ok(())
+    };
+    let dofs = |name: &str, node: usize| -> Result<[usize; 6], String> {
+        let mut out = [0; 6];
+        for (k, slot) in out.iter_mut().enumerate() {
+            *slot = dof_num.global_dof(node, k).filter(|&d| d < dof_num.n_free)
+                .ok_or_else(|| format!("{name} needs six free DOFs at node {node}"))?;
+        }
+        Ok(out)
+    };
+    let hinges = joints.iter().enumerate().map(|(index, joint)| {
+        let name = format!("Revolute joint {index}");
+        check_pair(&name, [joint.master_node, joint.slave_node])?;
         // Scaled first, so that no finite axis overflows or underflows.
         let largest = joint.axis.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         if joint.axis.iter().any(|v| !v.is_finite()) || largest == 0.0 {
-            return refuse("has an axis that is zero or not finite".into());
+            return Err(format!("{name} has an axis that is zero or not finite"));
         }
         let axis = joint.axis.map(|v| v / largest);
         let length = dot(axis, axis).sqrt();
-        let dofs = |node: usize| -> Result<[usize; 6], String> {
-            let mut out = [0; 6];
-            for (k, slot) in out.iter_mut().enumerate() {
-                *slot = dof_num.global_dof(node, k).filter(|&d| d < dof_num.n_free)
-                    .ok_or_else(|| format!("Revolute joint {index} needs six free DOFs at node {node}"))?;
-            }
-            Ok(out)
-        };
-        Ok(Joint { master: dofs(joint.master_node)?, slave: dofs(joint.slave_node)?, axis: axis.map(|v| v / length) })
-    }).collect()
+        Ok(Joint {
+            master: dofs(&name, joint.master_node)?,
+            slave: dofs(&name, joint.slave_node)?,
+            axis: axis.map(|v| v / length),
+        })
+    }).collect::<Result<Vec<_>, String>>()?;
+    let balls = balls.iter().enumerate().map(|(index, &pair)| {
+        let name = format!("Ball joint in constraints entry {index}");
+        check_pair(&name, pair)?;
+        let [master, slave] = [dofs(&name, pair[0])?, dofs(&name, pair[1])?];
+        Ok(Ball { master: [0, 1, 2].map(|k| master[k]), slave: [0, 1, 2].map(|k| slave[k]) })
+    }).collect::<Result<Vec<_>, String>>()?;
+    Ok((hinges, balls))
 }
 
 /// Solve a 3D frame with revolute joints by co-rotational large displacement analysis.
 ///
 /// `input` describes the frames alone, the two nodes of each joint unconnected: any EqualDOF tie
-/// that stood for the joint must be removed. Loads, uniform temperatures and prescribed support
+/// that stood for the joint must be removed. The one exception to "unconnected" is the ball
+/// joint: an EqualDOF constraint on DOFs 0, 1 and 2 of another pair of coincident nodes, whose
+/// rotations all stay free. Loads, uniform temperatures and prescribed support
 /// translations are ramped together over `n_increments` and mean what they mean in
 /// [`solve_corotational_3d`]; loads keep their global direction. `tolerance` applies as given.
 ///
 /// Refused with an error, never approximated:
 /// - no joints; joints whose nodes are missing, apart, supported, reused or without a frame;
 ///   a zero or non-finite axis;
-/// - any entry in `constraints` or `connectors`, and inclined supports;
+/// - ball joints whose nodes are missing, apart, supported, without a frame, or used by any
+///   other joint of either kind, so three pipes cannot share one ball;
+/// - any other entry in `constraints`, any connector, and inclined supports;
 /// - everything [`solve_corotational_3d`] refuses;
 /// - mechanisms and unstable states: the condensed tangent must be positive definite in the
 ///   undeformed model and at every converged increment, so a hinge that only tension
-///   stabilises is refused too;
+///   stabilises is refused too, and so is a straight pipe between two balls, which spins freely;
 /// - an increment that does not converge within `max_iter` iterations.
 ///
 /// The tangent is dense, so the cost grows with the cube of the number of DOFs.
@@ -297,9 +362,10 @@ pub fn solve_corotational_3d_revolute(
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return Err("Convergence tolerance must be finite and positive".into());
     }
-    if !input.constraints.is_empty() || !input.connectors.is_empty() {
-        return Err("Revolute joints are not solved together with constraints or connectors".into());
+    if !input.connectors.is_empty() {
+        return Err("Revolute joints are not solved together with connectors".into());
     }
+    let ball_pairs = ball_pairs(&input.constraints)?;
     if input.supports.values().any(|s| s.is_inclined.unwrap_or(false)) {
         return Err("Revolute joints are not solved together with inclined supports".into());
     }
@@ -321,7 +387,9 @@ pub fn solve_corotational_3d_revolute(
 
     let dof_num = DofNumbering::build_3d(input);
     let (n, nf) = (dof_num.n_total, dof_num.n_free);
-    let ties = checked_joints(input, joints, &dof_num)?;
+    let (ties, balls) = checked_joints(input, joints, &ball_pairs, &dof_num)?;
+    // Only recovers the forces of the ball joints; the solution does not use it.
+    let recovery = FreeConstraintSystem::build_3d(input, &dof_num)?;
     crate::solver::stability::refuse_axial_tips_3d(input, &dof_num, None, std::iter::empty())?;
     let metric = EquilibriumMetric::for_3d(input, &dof_num, None)?;
     let left_hand = input.left_hand.unwrap_or(false);
@@ -364,7 +432,7 @@ pub fn solve_corotational_3d_revolute(
 
     {
         let axes: Vec<_> = ties.iter().map(|t| t.axis).collect();
-        let condensed = Condensation::new(&ties, &axes, nf);
+        let condensed = Condensation::new(&ties, &balls, &axes, nf);
         let k = condensed.tangent(&assembled(&u, 0.0, 0.0).1, n, &ties, &axes, &vec![[0.0; 3]; ties.len()]);
         refuse_unstable(&k, condensed.n, "in the undeformed model")?;
     }
@@ -380,8 +448,8 @@ pub fn solve_corotational_3d_revolute(
             let predictor = iter == 0 && thermal_force != 0.0;
             let (f_int, k) = assembled(&u, load_factor, if predictor { converged_factor } else { load_factor });
             let residual: Vec<f64> = f_ext.iter().zip(&f_int).map(|(e, i)| e - i).collect();
-            let unbalance = balanced(&residual, &ties, &axes);
-            let applied = balanced(&f_ext, &ties, &axes);
+            let unbalance = balanced(&residual, &ties, &balls, &axes);
+            let applied = balanced(&f_ext, &ties, &balls, &axes);
             let error = match &motion {
                 // Not a state of this increment until the supports have moved.
                 Some(_) if supports_to.is_some() => f64::INFINITY,
@@ -393,7 +461,7 @@ pub fn solve_corotational_3d_revolute(
                     prescribed_motion::largest_member_force(input, &dof_num, &u, left_hand)
                 }),
             };
-            let condensed = Condensation::new(&ties, &axes, nf);
+            let condensed = Condensation::new(&ties, &balls, &axes, nf);
             if error < tolerance {
                 let k = if predictor { assembled(&u, load_factor, load_factor).1 } else { k };
                 let k = condensed.tangent(&k, n, &ties, &axes, &slave_moments(&f_int, &f_ext));
@@ -449,7 +517,7 @@ pub fn solve_corotational_3d_revolute(
         converged_factor = load_factor;
     }
 
-    let mut results = build_final_results_3d(input, &dof_num, &u, left_hand, &None, pre_solve, &[])?;
+    let mut results = build_final_results_3d(input, &dof_num, &u, left_hand, &recovery, pre_solve, &[])?;
     let issues = &mut results.structured_diagnostics;
     crate::known_issues::attach(issues, conditioning.into_iter().collect());
     crate::known_issues::attach(issues, crate::known_issues::for_3d(input, crate::known_issues::Analysis::Corotational));
