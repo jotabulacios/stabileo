@@ -14,6 +14,7 @@ use super::sparse_tangent::{
 };
 
 mod prescribed_motion;
+pub mod revolute;
 
 /// Resolve the local-Y reference ONCE from the INITIAL element geometry so the
 /// initial and corotated (deformed) local frames share the same reference.

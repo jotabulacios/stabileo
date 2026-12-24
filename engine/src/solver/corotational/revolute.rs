@@ -1,0 +1,494 @@
+//! Finite-rotation revolute joints between the frames of a 3D co-rotational model.
+//!
+//! A joint couples two coincident nodes. Both translate together, and the slave's rotation is
+//!
+//! ```text
+//! u_s = u_m,    R_s = R_m · exp(φ·a₀)
+//! ```
+//!
+//! where `a₀` is the hinge axis in the undeformed model and `φ` the turn of the joint. The axis
+//! is carried by the pipes: it stands at a = R_m·a₀ = R_s·a₀, however far they turn together.
+//! An EqualDOF tie of two rotation components is this joint only for infinitesimal rotations,
+//! because it leaves the axis where it was and subtracts rotation vectors.
+//!
+//! The constraint is eliminated, not penalised. The unknowns at a joint are the master's
+//! displacement and spin and φ; the slave's spin is δθ_s = δθ_m + a·δφ, and by virtual work the
+//! equilibrium equations are
+//!
+//! ```text
+//! f_m + f_s = 0,    m_m + m_s = 0,    a·m_s = 0
+//! ```
+//!
+//! Rotations are updated by composition (exp(δθ)·R), so every iterate satisfies the joint to
+//! rounding, and a step is accepted on the residual of these equations alone, under the
+//! caller's tolerance. The tangent only decides how fast that state is reached.
+//!
+//! The members are those of [`solve_corotational_3d`], with the limits of their formulation.
+
+use super::super::convergence::EquilibriumMetric;
+use super::*;
+
+/// Smallest pivot of the tangent, scaled to unit diagonal, that still counts as stiffness.
+const MIN_PIVOT: f64 = 1e-12;
+
+/// A frictionless hinge between two coincident nodes that share no member.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevoluteJoint3D {
+    pub master_node: usize,
+    pub slave_node: usize,
+    /// Hinge axis in the undeformed model, global components, any nonzero length.
+    pub axis: [f64; 3],
+}
+
+/// A joint in the solved state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevoluteState3D {
+    pub master_node: usize,
+    pub slave_node: usize,
+    /// Turn of the slave relative to the master about the axis (rad, right-handed). It is
+    /// accumulated, not wrapped to one revolution.
+    pub turn: f64,
+    /// Unit axis in the deformed configuration, global components.
+    pub axis: [f64; 3],
+    /// Force the joint exerts on the slave node (kN, global). The master receives the opposite.
+    pub force: [f64; 3],
+    /// Moment the joint exerts on the slave node (kN·m, global), normal to `axis` within the
+    /// solution tolerance. The master receives the opposite.
+    pub moment: [f64; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct RevoluteResult3D {
+    /// Always converged at the full load. Joint forces are in `joints`, not in
+    /// `results.constraint_forces`.
+    pub solution: CorotationalResult3D,
+    /// One state per joint, in input order.
+    pub joints: Vec<RevoluteState3D>,
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Rotation vector of exp(`left`)·exp(`right`), on the branch nearest to `near`.
+fn composed(left: [f64; 3], right: [f64; 3], near: [f64; 3]) -> [f64; 3] {
+    let v = rotation_vector_delta(&compose_rotation_deltas(&rotation_delta(left), &rotation_delta(right)));
+    let angle = dot(v, v).sqrt();
+    let size = dot(near, near).sqrt();
+    // The identity has no axis of its own: whole turns continue about the previous one.
+    let axis = if angle > 0.0 {
+        v.map(|c| c / angle)
+    } else if size > 0.0 {
+        near.map(|c| c / size)
+    } else {
+        return v;
+    };
+    let turns = ((dot(near, axis) - angle) / std::f64::consts::TAU).round();
+    if turns == 0.0 { v } else { axis.map(|c| c * (angle + std::f64::consts::TAU * turns)) }
+}
+
+struct Joint {
+    /// Global DOFs of the two nodes, translations first.
+    master: [usize; 6],
+    slave: [usize; 6],
+    axis: [f64; 3],
+}
+
+impl Joint {
+    fn current_axis(&self, u: &[f64]) -> [f64; 3] {
+        rotate_by([3, 4, 5].map(|k| u[self.master[k]]), &self.axis)
+    }
+}
+
+/// Condensation of the free DOFs onto the independent ones, for a given set of current axes.
+/// The slave's DOFs are eliminated and each joint adds its turn after the other unknowns.
+struct Condensation {
+    /// Independent unknowns that each free DOF follows, with their coefficients.
+    rows: Vec<Vec<(usize, f64)>>,
+    n: usize,
+}
+
+impl Condensation {
+    fn new(joints: &[Joint], axes: &[[f64; 3]], nf: usize) -> Self {
+        let slaves: std::collections::HashSet<usize> = joints.iter().flat_map(|j| j.slave).collect();
+        let mut rows = vec![Vec::new(); nf];
+        let mut n = 0;
+        for (_, row) in rows.iter_mut().enumerate().filter(|(dof, _)| !slaves.contains(dof)) {
+            *row = vec![(n, 1.0)];
+            n += 1;
+        }
+        for (joint, axis) in joints.iter().zip(axes) {
+            for k in 0..6 {
+                rows[joint.slave[k]] = rows[joint.master[k]].clone();
+            }
+            for k in 0..3 {
+                rows[joint.slave[3 + k]].push((n, axis[k]));
+            }
+            n += 1;
+        }
+        Self { rows, n }
+    }
+
+    fn vector(&self, free: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; self.n];
+        for (row, value) in self.rows.iter().zip(free) {
+            for &(q, c) in row {
+                out[q] += c * value;
+            }
+        }
+        out
+    }
+
+    fn expand(&self, q: &[f64]) -> Vec<f64> {
+        self.rows.iter().map(|row| row.iter().map(|&(i, c)| c * q[i]).sum()).collect()
+    }
+
+    /// Projected tangent, made symmetric. `slave_moments` are the moments (internal less
+    /// applied) on the slaves: the axis turns with the master, and the second variation of the
+    /// slave's rotation, ½·δφ·δθ_m × a, does work on them.
+    fn tangent(&self, k: &[f64], n_total: usize, joints: &[Joint], axes: &[[f64; 3]], slave_moments: &[[f64; 3]]) -> Vec<f64> {
+        let n = self.n;
+        let mut out = vec![0.0; n * n];
+        for (i, row_i) in self.rows.iter().enumerate() {
+            for (j, row_j) in self.rows.iter().enumerate() {
+                let value = 0.5 * (k[i * n_total + j] + k[j * n_total + i]);
+                if value == 0.0 {
+                    continue;
+                }
+                for &(p, a) in row_i {
+                    for &(q, b) in row_j {
+                        out[p * n + q] += a * value * b;
+                    }
+                }
+            }
+        }
+        for (index, ((joint, axis), moment)) in joints.iter().zip(axes).zip(slave_moments).enumerate() {
+            let turn = n - joints.len() + index;
+            let coupling = cross(*axis, *moment);
+            for k in 0..3 {
+                let spin = self.rows[joint.master[3 + k]][0].0;
+                out[turn * n + spin] += 0.5 * coupling[k];
+                out[spin * n + turn] += 0.5 * coupling[k];
+            }
+        }
+        out
+    }
+}
+
+/// The free residual or load with the forces the joints carry cancelled, still one entry per DOF
+/// so that the equilibrium metric weighs moments against forces as it always does.
+fn balanced(full: &[f64], joints: &[Joint], axes: &[[f64; 3]]) -> Vec<f64> {
+    let mut out = full.to_vec();
+    for (joint, axis) in joints.iter().zip(axes) {
+        for k in 0..6 {
+            out[joint.master[k]] += full[joint.slave[k]];
+            out[joint.slave[k]] = 0.0;
+        }
+        let about = dot([3, 4, 5].map(|k| full[joint.slave[k]]), *axis);
+        for k in 0..3 {
+            out[joint.slave[3 + k]] = about * axis[k];
+        }
+    }
+    out
+}
+
+/// A mechanism, or a state that is not a stable equilibrium, has no answer to report.
+fn refuse_unstable(k: &[f64], n: usize, state: &str) -> Result<(), String> {
+    let scale: Vec<f64> = (0..n).map(|i| k[i * n + i]).collect();
+    let stable = scale.iter().all(|d| d.is_finite() && *d > 0.0) && {
+        let mut l: Vec<f64> = (0..n * n).map(|p| k[p] / (scale[p / n] * scale[p % n]).sqrt()).collect();
+        cholesky_decompose(&mut l, n) && (0..n).all(|i| l[i * n + i].powi(2) > MIN_PIVOT)
+    };
+    if stable {
+        Ok(())
+    } else {
+        Err(format!(
+            "Co-rotational 3D with revolute joints: the tangent stiffness is not positive definite {state}; \
+             the structure is a mechanism or has lost stability"
+        ))
+    }
+}
+
+fn checked_joints(input: &SolverInput3D, joints: &[RevoluteJoint3D], dof_num: &DofNumbering) -> Result<Vec<Joint>, String> {
+    let nodes = input.nodes_by_id();
+    let framed: std::collections::HashSet<usize> = crate::ordered::values(&input.elements)
+        .filter(|e| e.elem_type == "frame")
+        .flat_map(|e| [e.node_i, e.node_j])
+        .collect();
+    let mut used = std::collections::HashSet::new();
+    joints.iter().enumerate().map(|(index, joint)| {
+        let refuse = |why: String| Err(format!("Revolute joint {index} {why}"));
+        let pair = [joint.master_node, joint.slave_node];
+        for node in pair {
+            if !nodes.contains_key(&node) {
+                return refuse(format!("refers to node {node}, which does not exist"));
+            }
+            if !framed.contains(&node) {
+                return refuse(format!("needs a frame member at node {node}"));
+            }
+            if !used.insert(node) {
+                return refuse(format!("uses node {node} more than once: each node belongs to one joint"));
+            }
+            if input.supports.values().any(|s| s.node_id == node) {
+                return refuse(format!("is at node {node}, which has a support"));
+            }
+        }
+        let [m, s] = pair.map(|n| nodes[&n]);
+        if (m.x, m.y, m.z) != (s.x, s.y, s.z) {
+            return refuse(format!("joins nodes {} and {}, which do not coincide", pair[0], pair[1]));
+        }
+        // Scaled first, so that no finite axis overflows or underflows.
+        let largest = joint.axis.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+        if joint.axis.iter().any(|v| !v.is_finite()) || largest == 0.0 {
+            return refuse("has an axis that is zero or not finite".into());
+        }
+        let axis = joint.axis.map(|v| v / largest);
+        let length = dot(axis, axis).sqrt();
+        let dofs = |node: usize| -> Result<[usize; 6], String> {
+            let mut out = [0; 6];
+            for (k, slot) in out.iter_mut().enumerate() {
+                *slot = dof_num.global_dof(node, k).filter(|&d| d < dof_num.n_free)
+                    .ok_or_else(|| format!("Revolute joint {index} needs six free DOFs at node {node}"))?;
+            }
+            Ok(out)
+        };
+        Ok(Joint { master: dofs(joint.master_node)?, slave: dofs(joint.slave_node)?, axis: axis.map(|v| v / length) })
+    }).collect()
+}
+
+/// Solve a 3D frame with revolute joints by co-rotational large displacement analysis.
+///
+/// `input` describes the frames alone, the two nodes of each joint unconnected: any EqualDOF tie
+/// that stood for the joint must be removed. Loads, uniform temperatures and prescribed support
+/// translations are ramped together over `n_increments` and mean what they mean in
+/// [`solve_corotational_3d`]; loads keep their global direction. `tolerance` applies as given.
+///
+/// Refused with an error, never approximated:
+/// - no joints; joints whose nodes are missing, apart, supported, reused or without a frame;
+///   a zero or non-finite axis;
+/// - any entry in `constraints` or `connectors`, and inclined supports;
+/// - everything [`solve_corotational_3d`] refuses;
+/// - mechanisms and unstable states: the condensed tangent must be positive definite in the
+///   undeformed model and at every converged increment, so a hinge that only tension
+///   stabilises is refused too;
+/// - an increment that does not converge within `max_iter` iterations.
+///
+/// The tangent is dense, so the cost grows with the cube of the number of DOFs.
+pub fn solve_corotational_3d_revolute(
+    input: &SolverInput3D,
+    joints: &[RevoluteJoint3D],
+    max_iter: usize,
+    tolerance: f64,
+    n_increments: usize,
+) -> Result<RevoluteResult3D, String> {
+    if joints.is_empty() {
+        return Err("No revolute joints given: use solve_corotational_3d".into());
+    }
+    if n_increments == 0 {
+        return Err("Number of load increments must be at least 1".into());
+    }
+    if max_iter == 0 {
+        return Err("Max iterations must be at least 1".into());
+    }
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err("Convergence tolerance must be finite and positive".into());
+    }
+    if !input.constraints.is_empty() || !input.connectors.is_empty() {
+        return Err("Revolute joints are not solved together with constraints or connectors".into());
+    }
+    if input.supports.values().any(|s| s.is_inclined.unwrap_or(false)) {
+        return Err("Revolute joints are not solved together with inclined supports".into());
+    }
+
+    let canonical = crate::solver::member_loads::space_input(input);
+    let input = canonical.as_ref();
+    crate::solver::linear::validate_input_3d(input)?;
+    crate::solver::linear::refuse_initial_free_rotation_loads_3d(input)?;
+    let pre_solve = crate::solver::pre_solve_gates::run_pre_solve_gates_3d(input);
+    if !(input.plates.is_empty() && input.quads.is_empty() && input.quad9s.is_empty()
+        && input.solid_shells.is_empty() && input.curved_shells.is_empty())
+    {
+        return Err("Corotational 3D solver does not support shell elements".into());
+    }
+    prescribed_motion::refuse_unsupported_motion(input)?;
+    crate::solver::feature_gates::refuse_3d(input, "Corotational analysis", &[crate::solver::feature_gates::Feature::Warping])?;
+    refuse_unsupported_thermal_3d(input)?;
+    let input = &checked_corotational_frames_3d(input)?;
+
+    let dof_num = DofNumbering::build_3d(input);
+    let (n, nf) = (dof_num.n_total, dof_num.n_free);
+    let ties = checked_joints(input, joints, &dof_num)?;
+    crate::solver::stability::refuse_axial_tips_3d(input, &dof_num, None, std::iter::empty())?;
+    let metric = EquilibriumMetric::for_3d(input, &dof_num, None)?;
+    let left_hand = input.left_hand.unwrap_or(false);
+    let f_total = assembly::assemble_load_vector_3d_dense(input, &external_loads_3d(input), &dof_num, &[]);
+    let thermal_force = thermal_force_scale(input);
+    let motion = prescribed_motion::SupportMotion::new(input, &dof_num);
+
+    // Nodes free to turn every way compose their rotations. Where a support holds some
+    // components, the others are updated as they are in `solve_corotational_3d`.
+    let slaves: std::collections::HashSet<usize> = joints.iter().map(|j| j.slave_node).collect();
+    let turning: Vec<[usize; 3]> = dof_num.node_order.iter()
+        .filter(|node| !slaves.contains(node))
+        .filter_map(|&node| {
+            let d = [3, 4, 5].map(|k| dof_num.global_dof(node, k).filter(|&d| d < nf));
+            Some([d[0]?, d[1]?, d[2]?])
+        })
+        .collect();
+
+    let assembled = |u: &[f64], force: f64, tangent: f64| {
+        let (mut f_int, mut k) = (vec![0.0; n], vec![0.0; n * n]);
+        assemble_corotational_3d_impl_with_magnitude(
+            input, &dof_num, u, &mut f_int, &mut |i, j, v, _| k[i * n + j] += v,
+            left_hand, ThermalFactors { force, tangent }, |_, _| {},
+        );
+        add_spring_contributions_3d(input, &dof_num, u, &mut f_int, &mut |i, j, v| k[i * n + j] += v);
+        (f_int, k)
+    };
+    let slave_moments = |f_int: &[f64], f_ext: &[f64]| -> Vec<[f64; 3]> {
+        ties.iter().map(|t| [3, 4, 5].map(|k| f_int[t.slave[k]] - f_ext[t.slave[k]])).collect()
+    };
+
+    let mut u = vec![0.0; n];
+    let mut turns = vec![0.0; ties.len()];
+    let mut iterations = 0;
+    let mut conditioning = None;
+    let mut u_converged = u.clone();
+    let mut naturals = member_deformations_3d(input, &dof_num, &u, left_hand);
+    let mut converged_factor = 0.0;
+    let mut joint_forces = vec![0.0; n];
+
+    {
+        let axes: Vec<_> = ties.iter().map(|t| t.axis).collect();
+        let condensed = Condensation::new(&ties, &axes, nf);
+        let k = condensed.tangent(&assembled(&u, 0.0, 0.0).1, n, &ties, &axes, &vec![[0.0; 3]; ties.len()]);
+        refuse_unstable(&k, condensed.n, "in the undeformed model")?;
+    }
+
+    for increment in 1..=n_increments {
+        let load_factor = increment as f64 / n_increments as f64;
+        let f_ext: Vec<f64> = f_total.iter().map(|f| load_factor * f).collect();
+        let mut supports_to = motion.as_ref().map(|m| m.at(load_factor));
+        let mut converged = false;
+        for iter in 0..max_iter {
+            iterations += 1;
+            let axes: Vec<_> = ties.iter().map(|t| t.current_axis(&u)).collect();
+            let predictor = iter == 0 && thermal_force != 0.0;
+            let (f_int, k) = assembled(&u, load_factor, if predictor { converged_factor } else { load_factor });
+            let residual: Vec<f64> = f_ext.iter().zip(&f_int).map(|(e, i)| e - i).collect();
+            let unbalance = balanced(&residual, &ties, &axes);
+            let applied = balanced(&f_ext, &ties, &axes);
+            let error = match &motion {
+                // Not a state of this increment until the supports have moved.
+                Some(_) if supports_to.is_some() => f64::INFINITY,
+                _ if thermal_force != 0.0 && metric.free_norm(&applied, None) == 0.0 => {
+                    metric.residual_against(&unbalance, load_factor * thermal_force, None)
+                }
+                None => metric.relative_residual(&unbalance, &applied, None, None),
+                Some(motion) => motion.relative_error(&metric, &unbalance, &applied, load_factor, None, || {
+                    prescribed_motion::largest_member_force(input, &dof_num, &u, left_hand)
+                }),
+            };
+            let condensed = Condensation::new(&ties, &axes, nf);
+            if error < tolerance {
+                let k = if predictor { assembled(&u, load_factor, load_factor).1 } else { k };
+                let k = condensed.tangent(&k, n, &ties, &axes, &slave_moments(&f_int, &f_ext));
+                refuse_unstable(&k, condensed.n, &format!("at load factor {load_factor}"))?;
+                joint_forces = residual.iter().map(|r| -r).collect();
+                converged = true;
+                break;
+            }
+
+            let mut r_f = residual[..nf].to_vec();
+            if let Some(to) = &supports_to {
+                let step: Vec<f64> = to.iter().zip(&u[nf..]).map(|(to, at)| to - at).collect();
+                prescribed_motion::subtract_support_step(&mut r_f, &step, &k, (&[], &[], &[]));
+            }
+            let k = condensed.tangent(&k, n, &ties, &axes, &slave_moments(&f_int, &f_ext));
+            let step = solve_free_dofs(&k, &condensed.vector(&r_f), condensed.n, &mut conditioning)?;
+            if step.iter().any(|v| !v.is_finite()) {
+                break;
+            }
+            let delta = condensed.expand(&step);
+            let before = u.clone();
+            for (at, d) in u.iter_mut().zip(&delta) {
+                *at += d;
+            }
+            for dofs in &turning {
+                let psi = dofs.map(|d| before[d]);
+                for (d, v) in dofs.iter().zip(composed(dofs.map(|d| delta[d]), psi, psi)) {
+                    u[*d] = v;
+                }
+            }
+            for (index, tie) in ties.iter().enumerate() {
+                turns[index] += step[condensed.n - ties.len() + index];
+                let master = [3, 4, 5].map(|k| u[tie.master[k]]);
+                let near = [3, 4, 5].map(|k| before[tie.slave[k]]);
+                let slave = composed(master, tie.axis.map(|a| a * turns[index]), near);
+                for k in 0..3 {
+                    u[tie.slave[k]] = u[tie.master[k]];
+                    u[tie.slave[3 + k]] = slave[k];
+                }
+            }
+            if let Some(to) = supports_to.take() {
+                u[nf..].copy_from_slice(&to);
+            }
+        }
+        if !converged {
+            return Err(format!(
+                "Co-rotational 3D with revolute joints did not converge at load factor {load_factor} \
+                 (last converged {converged_factor}); use more load increments or iterations"
+            ));
+        }
+        naturals = on_one_branch_3d(input, &dof_num, (&u_converged, &naturals), &u, left_hand)?;
+        u_converged.copy_from_slice(&u);
+        converged_factor = load_factor;
+    }
+
+    let mut results = build_final_results_3d(input, &dof_num, &u, left_hand, &None, pre_solve, &[])?;
+    let issues = &mut results.structured_diagnostics;
+    crate::known_issues::attach(issues, conditioning.into_iter().collect());
+    crate::known_issues::attach(issues, crate::known_issues::for_3d(input, crate::known_issues::Analysis::Corotational));
+    if naturals.iter().any(|d| d.natural > crate::known_issues::NL3_NATURAL_ROTATION) {
+        crate::known_issues::attach(issues, vec![crate::known_issues::corotational_natural_rotation()]);
+    }
+    crate::known_issues::refuse(issues)?;
+
+    let states = joints.iter().zip(&ties).zip(&turns).map(|((joint, tie), &turn)| RevoluteState3D {
+        master_node: joint.master_node,
+        slave_node: joint.slave_node,
+        turn,
+        axis: tie.current_axis(&u),
+        force: [0, 1, 2].map(|k| joint_forces[tie.slave[k]]),
+        moment: [3, 4, 5].map(|k| joint_forces[tie.slave[k]]),
+    }).collect();
+    Ok(RevoluteResult3D {
+        solution: CorotationalResult3D {
+            results,
+            iterations,
+            converged: true,
+            load_increments: n_increments,
+            load_factor: 1.0,
+            max_displacement: compute_max_displacement_3d(&dof_num, &u),
+        },
+        joints: states,
+    })
+}
+
+/// Restrained force of the uniform temperatures, EA·α·ΔT over the heated members: the
+/// convergence reference where nothing else loads the structure.
+fn thermal_force_scale(input: &SolverInput3D) -> f64 {
+    let e: std::collections::HashMap<_, _> = input.materials.values().map(|m| (m.id, m.e * 1000.0)).collect();
+    let a: std::collections::HashMap<_, _> = input.sections.values().map(|s| (s.id, s.a)).collect();
+    let strains = uniform_thermal_strains_3d(input);
+    crate::ordered::values(&input.elements)
+        .filter_map(|el| Some(e[&el.material_id] * a[&el.section_id] * strains.get(&el.id)?))
+        .fold(0.0, f64::hypot)
+}
+
+#[cfg(test)]
+mod tests;
