@@ -3,7 +3,8 @@
 //! Newton iterations, conversion of the dense free block of the tangent to
 //! constraint-reduced CSC form (plus a triplet-based variant that never
 //! materializes the dense tangent), and an SPD sparse solve with a
-//! size-capped dense LU fallback.
+//! size-capped dense LU fallback. Revolute joint trials first try a signed
+//! sparse factorization when their intermediate tangents are indefinite.
 //!
 //! Hoisted verbatim from `corotational.rs` (the reference implementation);
 //! `arc_length.rs` carried near-identical private copies. The only
@@ -113,7 +114,7 @@ pub(crate) fn solve_tangent_sparse(
     r_s: &[f64],
     cache: &mut Option<SparseSymbolicCache>,
 ) -> Result<Vec<f64>, String> {
-    solve_tangent_sparse_impl(k_s, r_s, cache, None, false)
+    solve_tangent_sparse_impl(k_s, r_s, cache, None, false, false)
 }
 
 pub(crate) fn solve_tangent_sparse_diagnosed(
@@ -122,7 +123,7 @@ pub(crate) fn solve_tangent_sparse_diagnosed(
     cache: &mut Option<SparseSymbolicCache>,
     conditioning: &mut Option<crate::types::StructuredDiagnostic>,
 ) -> Result<Vec<f64>, String> {
-    solve_tangent_sparse_impl(k_s, r_s, cache, Some(conditioning), false)
+    solve_tangent_sparse_impl(k_s, r_s, cache, Some(conditioning), false, false)
 }
 
 pub(crate) fn solve_tangent_sparse_refined_diagnosed(
@@ -131,7 +132,32 @@ pub(crate) fn solve_tangent_sparse_refined_diagnosed(
     cache: &mut Option<SparseSymbolicCache>,
     conditioning: &mut Option<crate::types::StructuredDiagnostic>,
 ) -> Result<Vec<f64>, String> {
-    solve_tangent_sparse_impl(k_s, r_s, cache, Some(conditioning), true)
+    solve_tangent_sparse_impl(k_s, r_s, cache, Some(conditioning), true, false)
+}
+
+/// A signed sparse step is allowed only for the intermediate joint iterates.
+/// The separate stiffness check at each converged increment still requires SPD.
+pub(crate) fn solve_joint_tangent(
+    k: &CscMatrix,
+    rhs: &[f64],
+    cache: &mut Option<SparseSymbolicCache>,
+    conditioning: &mut Option<crate::types::StructuredDiagnostic>,
+) -> Result<Vec<f64>, String> {
+    solve_tangent_sparse_impl(k, rhs, cache, Some(conditioning), false, true)
+}
+
+fn signed_step(sym: &SymbolicCholesky, k: &CscMatrix, rhs: &[f64]) -> Option<Vec<f64>> {
+    use super::equilibrium::{refine, sparse_residual};
+    let factor = crate::linalg::sparse_chol::SignedFactor::new(sym, k)?;
+    let step = refine(factor.solve(rhs), |r| factor.solve(r), |u| sparse_residual(k, rhs, u));
+    let norm = |v: &[f64]| v.iter().fold(0.0_f64, |acc, &x| acc.hypot(x));
+    let residual = norm(&sparse_residual(k, rhs, &step));
+    let scale = norm(rhs);
+    // Verify the linear correction on the full reduced operator. An inaccurate
+    // step goes through the original pivoted LU fallback. Neither solve can
+    // bypass nonlinear equilibrium or the positive stiffness check.
+    (step.iter().all(|v| v.is_finite()) && residual.is_finite() && scale.is_finite()
+        && residual <= 1e-7 * scale).then_some(step)
 }
 
 fn solve_tangent_sparse_impl(
@@ -140,6 +166,7 @@ fn solve_tangent_sparse_impl(
     cache: &mut Option<SparseSymbolicCache>,
     conditioning: Option<&mut Option<crate::types::StructuredDiagnostic>>,
     refine: bool,
+    joint: bool,
 ) -> Result<Vec<f64>, String> {
     let factor = cached_numeric(cache, k_s);
     if let Some(conditioning) = conditioning {
@@ -157,6 +184,11 @@ fn solve_tangent_sparse_impl(
             "Tangent stiffness is not SPD (sparse Cholesky) and the dense LU fallback would need a {n}×{n} dense matrix ({} MB), over the {MAX_DENSE_FALLBACK_DOFS}-DOF ceiling",
             8 * n * n / 1_000_000
         ));
+    }
+    if joint {
+        if let Some(step) = signed_step(cached_symbolic(cache, k_s), k_s, r_s) {
+            return Ok(step);
+        }
     }
     let mut k_work = k_s.to_dense_symmetric();
     let mut r_work = r_s.to_vec();
@@ -219,5 +251,47 @@ mod containment_tests {
                 assert_eq!(crate::solver::definiteness::sparse_pivot_check(factor, &k).is_some(), warns, "{diagonal}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod joint_step_tests {
+    use super::*;
+
+    #[test]
+    fn signed_joint_step_matches_pivoted_dense_lu_under_both_orderings() {
+        for n in [7usize, 139] {
+            let mut a = vec![0.; n*n];
+            let rhs: Vec<_> = (0..n).map(|j| (j as f64 + 1.).cos()).collect();
+            for i in 0..n {
+                a[i*n+i] = if i % 3 == 0 { -2. } else { 3. };
+                for j in [i+1,i+4,i+11].into_iter().filter(|&j| j < n) {
+                    a[i*n+j] = 0.31;
+                    a[j*n+i] = 0.31;
+                }
+            }
+            let k = CscMatrix::from_dense_symmetric(&a, n);
+            let mut reference = rhs.clone();
+            let reference = lu_solve(&mut a, &mut reference, n).unwrap();
+            assert!(cached_numeric(&mut None, &k).is_none());
+            for order in [CholOrdering::Amd, CholOrdering::Rcm] {
+                let sym = symbolic_cholesky_with(&k, order);
+                let step = signed_step(&sym, &k, &rhs).unwrap();
+                assert!(step.iter().zip(&reference).all(|(x,y)| (x-y).abs() < 1e-12));
+            }
+            let x = solve_joint_tangent(&k, &rhs, &mut None, &mut None).unwrap();
+            assert!(x.iter().zip(reference).all(|(x,y)| (x-y).abs() < 1e-12));
+        }
+    }
+
+    #[test]
+    fn zero_pivots_still_need_pivoting_and_mechanisms_still_fail() {
+        let k = CscMatrix::from_dense_symmetric(&[0.,1.,1.,0.],2);
+        let rhs = [2.,-4.];
+        assert!(signed_step(&symbolic_cholesky(&k), &k, &rhs).is_none());
+        assert_eq!(solve_joint_tangent(&k, &rhs, &mut None, &mut None).unwrap(), [-4.,2.]);
+        let singular = CscMatrix::from_dense_symmetric(&[1.,1.,1.,1.],2);
+        assert!(signed_step(&symbolic_cholesky(&singular), &singular, &rhs).is_none());
+        assert!(solve_joint_tangent(&singular, &rhs, &mut None, &mut None).is_err());
     }
 }

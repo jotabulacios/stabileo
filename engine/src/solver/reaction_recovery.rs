@@ -431,19 +431,13 @@ impl PhysicalForces {
         input: &SolverInput3D,
         dofs: &DofNumbering,
         u: &[f64],
+        low: &[f64],
         left_hand: bool,
         its: &[InclinedTransformData],
     ) -> Self {
         let mut f = vec![0.0; dofs.n_total];
         let mut discard = |_, _, _| {};
-        super::corotational::assemble_corotational_3d_impl(
-            input,
-            dofs,
-            u,
-            &mut f,
-            &mut discard,
-            left_hand,
-        );
+        super::corotational::assemble_precise_forces(input, dofs, u, low, &mut f, left_hand);
         super::corotational::add_spring_contributions_3d(input, dofs, u, &mut f, &mut discard);
         Self(super::assembly::to_inclined_free(f, its, dofs.n_total), ExpandedReactionModel::space(input))
     }

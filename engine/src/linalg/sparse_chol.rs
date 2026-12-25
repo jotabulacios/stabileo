@@ -1577,6 +1577,12 @@ mod tests {
 /// refused, never regularized: callers may move their spectral shift and retry.
 /// Storage is O(nnz(L) + n), with no dense matrix allocation.
 pub fn sparse_negative_inertia(sym: &SymbolicCholesky, a: &CscMatrix) -> Option<usize> {
+    let (_, d) = signed_ldlt(sym, a)?;
+    Some(d.iter().filter(|&&x| x < 0.0).count())
+}
+
+/// Unit lower triangle and signed diagonal. A tiny pivot requires pivoting by the caller.
+fn signed_ldlt(sym: &SymbolicCholesky, a: &CscMatrix) -> Option<(Vec<f64>, Vec<f64>)> {
     if a.n != sym.n || structural_fingerprint(a) != sym.pa_fingerprint { return None; }
     let n = a.n;
     let mut l = vec![0.0f64; sym.l_nnz];
@@ -1588,7 +1594,6 @@ pub fn sparse_negative_inertia(sym: &SymbolicCholesky, a: &CscMatrix) -> Option<
             contributors[sym.l_row_idx[p]].push((j,p));
         }
     }
-    let mut negative = 0;
     for j in 0..n {
         let range = sym.l_col_ptr[j]..sym.l_col_ptr[j+1];
         for p in range.clone() { x[sym.l_row_idx[p]] = 0.0; }
@@ -1604,14 +1609,50 @@ pub fn sparse_negative_inertia(sym: &SymbolicCholesky, a: &CscMatrix) -> Option<
         let pivot = x[j];
         if !pivot.is_finite() || pivot.abs() <= 64.0 * f64::EPSILON * scale.max(f64::MIN_POSITIVE) { return None; }
         d[j] = pivot;
-        negative += usize::from(pivot < 0.0);
         l[range.start] = 1.0;
         for p in range.start+1..range.end {
             l[p] = x[sym.l_row_idx[p]] / pivot;
             if !l[p].is_finite() { return None; }
         }
     }
-    Some(negative)
+    Some((l, d))
+}
+
+/// An indefinite trial tangent can have a well-defined Newton step. This factor
+/// supplies only that step. The caller must check the residual and separately
+/// establish stability at the accepted configuration.
+pub(crate) struct SignedFactor<'a> {
+    sym: &'a SymbolicCholesky,
+    l: Vec<f64>,
+    d: Vec<f64>,
+}
+
+impl<'a> SignedFactor<'a> {
+    pub(crate) fn new(sym: &'a SymbolicCholesky, a: &CscMatrix) -> Option<Self> {
+        let (l, d) = signed_ldlt(sym, a)?;
+        Some(Self { sym, l, d })
+    }
+
+    pub(crate) fn solve(&self, rhs: &[f64]) -> Vec<f64> {
+        let sym = self.sym;
+        let mut y: Vec<_> = sym.perm.iter().map(|&old| rhs[old]).collect();
+        for j in 0..sym.n {
+            let v = y[j];
+            for p in sym.l_col_ptr[j] + 1..sym.l_col_ptr[j + 1] {
+                y[sym.l_row_idx[p]] -= self.l[p] * v;
+            }
+        }
+        let mut x = vec![0.; sym.n];
+        for j in (0..sym.n).rev() {
+            let mut v = y[j] / self.d[j];
+            for p in sym.l_col_ptr[j] + 1..sym.l_col_ptr[j + 1] {
+                v -= self.l[p] * y[sym.l_row_idx[p]];
+            }
+            y[j] = v;
+            x[sym.perm[j]] = v;
+        }
+        x
+    }
 }
 
 #[cfg(test)]

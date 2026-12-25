@@ -44,6 +44,13 @@ use super::*;
 /// Smallest pivot of the tangent, scaled to unit diagonal, that still counts as stiffness.
 const MIN_PIVOT: f64 = 1e-12;
 
+/// Halvings of a load increment that does not converge as one step.
+const MAX_HALVINGS: u32 = 6;
+
+/// Iterations without a new smallest residual after which a part of an increment is given up.
+/// The undivided increment always has the caller's whole budget.
+const STALLED: usize = 15;
+
 /// A frictionless hinge between two coincident nodes that share no member.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RevoluteJoint3D {
@@ -102,6 +109,20 @@ fn composed(left: [f64; 3], right: [f64; 3], near: [f64; 3]) -> [f64; 3] {
     };
     let turns = ((dot(near, axis) - angle) / std::f64::consts::TAU).round();
     if turns == 0.0 { v } else { axis.map(|c| c * (angle + std::f64::consts::TAU * turns)) }
+}
+
+/// Displacements of every DOF and turns of the revolute joints.
+#[derive(Clone)]
+struct State {
+    // Low parts of the translations travel with the accepted state on a retry.
+    low: Vec<f64>,
+    u: Vec<f64>,
+    turns: Vec<f64>,
+}
+
+struct Load {
+    factor: f64,
+    f_ext: Vec<f64>,
 }
 
 /// Free translations of the two nodes of a ball joint.
@@ -397,7 +418,10 @@ fn checked_joints(
 /// - mechanisms and unstable states: the condensed tangent must be positive definite in the
 ///   undeformed model and at every converged increment, so a hinge that only tension
 ///   stabilises is refused too, and so is a straight pipe between two balls, which spins freely;
-/// - an increment that does not converge within `max_iter` iterations.
+/// - an increment that does not converge within `max_iter` iterations, neither whole nor in
+///   parts down to 1/64 of it, each under the same tolerance;
+/// - a residual that stalls above `tolerance` at the rounding level of the displacements, as it
+///   does next to very short stiff members: the error says so, and shorter steps are not tried.
 ///
 /// Large systems use a sparse projected tangent and reuse its symbolic factorization.
 pub fn solve_corotational_3d_revolute(
@@ -475,14 +499,14 @@ pub fn solve_corotational_3d_revolute(
         })
         .collect();
 
-    let assembled = |u: &[f64], force: f64, tangent: f64| {
+    let assembled = |u: &[f64], low: &[f64], force: f64, tangent: f64| {
         let mut f_int = vec![0.0; n];
         let mut k = Vec::new();
         let mut add = |i, j, v| {
             if i < nf && v != 0.0 { k.push((i, j, v)); }
         };
         assemble_corotational_3d_impl_with_magnitude(
-            input, &dof_num, u, &mut f_int, &mut |i, j, v, _| add(i, j, v),
+            input, &dof_num, u, low, &mut f_int, &mut |i, j, v, _| add(i, j, v),
             left_hand, ThermalFactors { force, tangent }, |_, _| {},
         );
         add_spring_contributions_3d(input, &dof_num, u, &mut f_int, &mut add);
@@ -492,106 +516,185 @@ pub fn solve_corotational_3d_revolute(
         ties.iter().map(|t| [3, 4, 5].map(|k| f_int[t.slave[k]] - f_ext[t.slave[k]])).collect()
     };
 
-    let mut u = vec![0.0; n];
-    let mut turns = vec![0.0; ties.len()];
+    let mut state = State { low: vec![0.0; n], u: vec![0.0; n], turns: vec![0.0; ties.len()] };
     let mut iterations = 0;
     let mut conditioning = None;
     let mut cache = None;
-    let mut u_converged = u.clone();
-    let mut naturals = member_deformations_3d(input, &dof_num, &u, left_hand);
+    let mut naturals = member_deformations_3d(input, &dof_num, &state.u, left_hand);
     let mut converged_factor = 0.0;
     let mut joint_forces = vec![0.0; n];
 
     {
         let axes: Vec<_> = ties.iter().map(|t| t.axis).collect();
         let condensed = Condensation::new(&ties, &balls, &axes, nf);
-        let k = condensed.tangent(&assembled(&u, 0.0, 0.0).1, &ties, &axes, &vec![[0.0; 3]; ties.len()]);
+        let k = condensed.tangent(&assembled(&state.u, &state.low, 0.0, 0.0).1, &ties, &axes, &vec![[0.0; 3]; ties.len()]);
         refuse_unstable(k, &mut cache, "in the undeformed model")?;
     }
 
-    for increment in 1..=n_increments {
-        let load_factor = increment as f64 / n_increments as f64;
-        let f_ext: Vec<f64> = f_total.iter().map(|f| load_factor * f).collect();
+    // What the tolerance is compared with, for a force vector out of balance at a state.
+    let relative = |force: &[f64], u: &[f64], axes: &[[f64; 3]], load: &Load| {
+        let unbalance = balanced(force, &ties, &balls, axes);
+        let applied = balanced(&load.f_ext, &ties, &balls, axes);
+        match &motion {
+            _ if thermal_force != 0.0 && metric.free_norm(&applied, None) == 0.0 => {
+                metric.residual_against(&unbalance, load.factor * thermal_force, None)
+            }
+            None => metric.relative_residual(&unbalance, &applied, None, None),
+            Some(motion) => motion.relative_error(&metric, &unbalance, &applied, load.factor, None, || {
+                prescribed_motion::largest_member_force(input, &dof_num, u, left_hand)
+            }),
+        }
+    };
+    // Residual that remains because the displacements are rounded to double precision: half a
+    // unit in the last place of each one, through the stiffness of every member it moves. In a
+    // short member that is of the order of 12EI/L³ times the rounding of its translations.
+    let rounding = |u: &[f64], load: &Load| {
+        let mut force = vec![0.0f64; n];
+        for (i, j, v) in assembled(u, &[], load.factor, load.factor).1 {
+            force[i] = force[i].hypot(0.5 * f64::EPSILON * v * u[j]);
+        }
+        let axes: Vec<_> = ties.iter().map(|t| t.current_axis(u)).collect();
+        relative(&force, u, &axes, load)
+    };
+    let translations: Vec<_> = dof_num.map.iter()
+        .filter_map(|(&(_, axis), &d)| (axis < 3 && d < nf).then_some(d)).collect();
+    // The state after a Newton step, its rotations composed.
+    let advanced = |from: &State, condensed: &Condensation, step: &[f64]| {
+        let before = &from.u;
+        let delta = condensed.expand(step);
+        let mut u = before.clone();
+        let mut turns = from.turns.clone();
+        for (at, d) in u.iter_mut().zip(&delta) {
+            *at += d;
+        }
+        // TwoSum retains the part of a Newton step smaller than one ulp
+        // of a node's travel. It matters in the difference across a stiff stub.
+        let mut low = from.low.clone();
+        for &d in &translations {
+            let inc = delta[d] + low[d];
+            let sum = before[d] + inc;
+            let b = sum - before[d];
+            low[d] = (before[d] - (sum - b)) + (inc - b);
+            u[d] = sum;
+        }
+        for dofs in &turning {
+            let psi = dofs.map(|d| before[d]);
+            for (d, v) in dofs.iter().zip(composed(dofs.map(|d| delta[d]), psi, psi)) {
+                u[*d] = v;
+            }
+        }
+        for (index, tie) in ties.iter().enumerate() {
+            turns[index] += step[condensed.n - ties.len() + index];
+            let master = [3, 4, 5].map(|k| u[tie.master[k]]);
+            let near = [3, 4, 5].map(|k| before[tie.slave[k]]);
+            let slave = composed(master, tie.axis.map(|a| a * turns[index]), near);
+            for k in 0..3 {
+                u[tie.slave[k]] = u[tie.master[k]];
+                u[tie.slave[3 + k]] = slave[k];
+            }
+        }
+        State { u, turns, low }
+    };
+
+    // Position within the current increment, in parts of 2^MAX_HALVINGS, and the step tried next.
+    const WHOLE: u32 = 1 << MAX_HALVINGS;
+    let (mut increment, mut done, mut part) = (1, 0u32, WHOLE);
+    while increment <= n_increments {
+        let load_factor = if done + part == WHOLE {
+            increment as f64 / n_increments as f64
+        } else {
+            ((increment - 1) as f64 + (done + part) as f64 / WHOLE as f64) / n_increments as f64
+        };
+        let divided = part < WHOLE;
+        let load = Load { factor: load_factor, f_ext: f_total.iter().map(|f| load_factor * f).collect() };
+        let mut trial = state.clone();
         let mut supports_to = motion.as_ref().map(|m| m.at(load_factor));
+        let mut failure = None;
         let mut converged = false;
+        let (mut best, mut best_at, mut best_u) = (f64::INFINITY, 0, Vec::new());
         for iter in 0..max_iter {
             iterations += 1;
-            let axes: Vec<_> = ties.iter().map(|t| t.current_axis(&u)).collect();
             let predictor = iter == 0 && thermal_force != 0.0;
-            let (f_int, k) = assembled(&u, load_factor, if predictor { converged_factor } else { load_factor });
-            let residual: Vec<f64> = f_ext.iter().zip(&f_int).map(|(e, i)| e - i).collect();
-            let unbalance = balanced(&residual, &ties, &balls, &axes);
-            let applied = balanced(&f_ext, &ties, &balls, &axes);
-            let error = match &motion {
-                // Not a state of this increment until the supports have moved.
-                Some(_) if supports_to.is_some() => f64::INFINITY,
-                _ if thermal_force != 0.0 && metric.free_norm(&applied, None) == 0.0 => {
-                    metric.residual_against(&unbalance, load_factor * thermal_force, None)
-                }
-                None => metric.relative_residual(&unbalance, &applied, None, None),
-                Some(motion) => motion.relative_error(&metric, &unbalance, &applied, load_factor, None, || {
-                    prescribed_motion::largest_member_force(input, &dof_num, &u, left_hand)
-                }),
-            };
+            let axes: Vec<_> = ties.iter().map(|t| t.current_axis(&trial.u)).collect();
+            let (f_int, k) = assembled(&trial.u, &trial.low, load_factor, if predictor { converged_factor } else { load_factor });
+            let residual: Vec<f64> = load.f_ext.iter().zip(&f_int).map(|(e, i)| e - i).collect();
+            // Not a state of this increment until the supports have moved.
+            let error = if supports_to.is_some() { f64::INFINITY } else { relative(&residual, &trial.u, &axes, &load) };
             let condensed = Condensation::new(&ties, &balls, &axes, nf);
             if error < tolerance {
-                let k = if predictor { assembled(&u, load_factor, load_factor).1 } else { k };
-                let k = condensed.tangent(&k, &ties, &axes, &slave_moments(&f_int, &f_ext));
+                let k = if predictor { assembled(&trial.u, &trial.low, load_factor, load_factor).1 } else { k };
+                let k = condensed.tangent(&k, &ties, &axes, &slave_moments(&f_int, &load.f_ext));
                 refuse_unstable(k, &mut cache, &format!("at load factor {load_factor}"))?;
                 joint_forces = residual.iter().map(|r| -r).collect();
                 converged = true;
                 break;
             }
+            if error < best {
+                (best, best_at) = (error, iter);
+                best_u.clone_from(&trial.u);
+            } else if divided && iter - best_at >= STALLED {
+                break;
+            }
 
             let mut r_f = residual[..nf].to_vec();
             if let Some(to) = &supports_to {
-                let step: Vec<f64> = to.iter().zip(&u[nf..]).map(|(to, at)| to - at).collect();
+                let step: Vec<f64> = to.iter().zip(&trial.u[nf..]).map(|(to, at)| to - at).collect();
                 // Use the original free-to-restrained block before eliminating joints.
                 for &(i, j, value) in &k {
                     if j >= nf { r_f[i] -= value * step[j - nf]; }
                 }
             }
-            let k = condensed.tangent(&k, &ties, &axes, &slave_moments(&f_int, &f_ext));
+            let k = condensed.tangent(&k, &ties, &axes, &slave_moments(&f_int, &load.f_ext));
             let rhs = condensed.vector(&r_f);
             let step = if k.n < SPARSE_THRESHOLD {
-                solve_free_dofs(&k.to_dense_symmetric(), &rhs, k.n, &mut conditioning)?
+                solve_free_dofs(&k.to_dense_symmetric(), &rhs, k.n, &mut conditioning)
             } else {
-                solve_tangent_sparse_diagnosed(&k, &rhs, &mut cache, &mut conditioning)?
+                crate::solver::sparse_tangent::solve_joint_tangent(&k, &rhs, &mut cache, &mut conditioning)
             };
-            if step.iter().any(|v| !v.is_finite()) {
-                break;
-            }
-            let delta = condensed.expand(&step);
-            let before = u.clone();
-            for (at, d) in u.iter_mut().zip(&delta) {
-                *at += d;
-            }
-            for dofs in &turning {
-                let psi = dofs.map(|d| before[d]);
-                for (d, v) in dofs.iter().zip(composed(dofs.map(|d| delta[d]), psi, psi)) {
-                    u[*d] = v;
+            let step = match step {
+                Ok(step) if step.iter().all(|v| v.is_finite()) => step,
+                Ok(_) => break,
+                Err(why) => {
+                    failure = Some(why);
+                    break;
                 }
-            }
-            for (index, tie) in ties.iter().enumerate() {
-                turns[index] += step[condensed.n - ties.len() + index];
-                let master = [3, 4, 5].map(|k| u[tie.master[k]]);
-                let near = [3, 4, 5].map(|k| before[tie.slave[k]]);
-                let slave = composed(master, tie.axis.map(|a| a * turns[index]), near);
-                for k in 0..3 {
-                    u[tie.slave[k]] = u[tie.master[k]];
-                    u[tie.slave[3 + k]] = slave[k];
-                }
-            }
+            };
+            trial = advanced(&trial, &condensed, &step);
             if let Some(to) = supports_to.take() {
-                u[nf..].copy_from_slice(&to);
+                trial.u[nf..].copy_from_slice(&to);
             }
         }
         if !converged {
-            return Err(format!(
+            // The floor falls no faster than the load, so shorter steps cannot pass under it.
+            let floor = if best.is_finite() { rounding(&best_u, &load) } else { 0.0 };
+            if best <= floor {
+                return Err(format!(
+                    "Co-rotational 3D with revolute joints did not converge at load factor {load_factor} \
+                     (last converged {converged_factor}): the residual stalled at {best:.1e}, above the tolerance \
+                     {tolerance:.1e} but within the rounding of the displacements (about {floor:.1e}); \
+                     a member is too short for its stiffness"
+                ));
+            }
+            if part > 1 {
+                part /= 2;
+                continue;
+            }
+            return Err(failure.unwrap_or_else(|| format!(
                 "Co-rotational 3D with revolute joints did not converge at load factor {load_factor} \
-                 (last converged {converged_factor}); use more load increments or iterations"
-            ));
+                 (last converged {converged_factor}; smallest residual {best:.1e} against {tolerance:.1e}); \
+                 use more load increments or iterations"
+            )));
         }
+        let u = &trial.u;
+        // A step that lands on another branch is too long as well.
+        naturals = match on_one_branch_3d(input, &dof_num, (&state.u, &naturals), u, left_hand) {
+            Ok(now) => now,
+            Err(_) if part > 1 => {
+                part /= 2;
+                continue;
+            }
+            Err(why) => return Err(why),
+        };
         for &(node, dofs) in &sprung {
             let psi = dofs.map(|d| u[d]);
             let angle = dot(psi, psi).sqrt();
@@ -602,12 +705,20 @@ pub fn solve_corotational_3d_revolute(
                 ));
             }
         }
-        naturals = on_one_branch_3d(input, &dof_num, (&u_converged, &naturals), &u, left_hand)?;
-        u_converged.copy_from_slice(&u);
+        state = trial;
         converged_factor = load_factor;
+        done += part;
+        if done == WHOLE {
+            (increment, done) = (increment + 1, 0);
+        }
+        // Lengthen the step again where the coarser division allows it.
+        if part < WHOLE && done % (2 * part) == 0 {
+            part *= 2;
+        }
     }
+    let State { u, turns, low } = state;
 
-    let mut results = build_final_results_3d(input, &dof_num, &u, left_hand, &recovery, pre_solve, &[])?;
+    let mut results = build_precise_results_3d(input, &dof_num, &u, &low, left_hand, &recovery, pre_solve, &[])?;
     let issues = &mut results.structured_diagnostics;
     crate::known_issues::attach(issues, conditioning.into_iter().collect());
     crate::known_issues::attach(issues, crate::known_issues::for_3d(input, crate::known_issues::Analysis::Corotational));

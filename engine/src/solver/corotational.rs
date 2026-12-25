@@ -1896,7 +1896,7 @@ fn solve_corotational_3d_along(
                 &dof_num, sparse_tangent, &inclined, internal,
                 |internal, mut scatter| {
                     assemble_corotational_3d_impl_with_magnitude(
-                        input, &dof_num, &u_geom, internal, &mut scatter, left_hand,
+                        input, &dof_num, &u_geom, &[], internal, &mut scatter, left_hand,
                         ThermalFactors { force: load_factor, tangent: tangent_factor },
                         |element, axes| {
                             if has_releases { current_frames.insert(element, axes); }
@@ -2078,13 +2078,33 @@ pub(super) fn assemble_corotational_3d_impl(
     scatter: &mut impl FnMut(usize, usize, f64),
     left_hand: bool,
 ) {
-    assemble_corotational_3d_impl_with_magnitude(input, dof_num, u_full, f_int, &mut |i, j, k, _| scatter(i, j, k), left_hand, ThermalFactors { force: 1.0, tangent: 1.0 }, |_, _| {});
+    assemble_corotational_3d_impl_with_magnitude(input, dof_num, u_full, &[], f_int, &mut |i, j, k, _| scatter(i, j, k), left_hand, ThermalFactors { force: 1.0, tangent: 1.0 }, |_, _| {});
+}
+
+/// Relative translation across one member, including any low parts saved
+/// by the joint solver. Both assembly and force recovery use this same chord.
+fn chord_increment(u: &[f64], low: &[f64], dofs: &[usize]) -> [f64; 3] {
+    [0, 1, 2].map(|k| {
+        let (i, j) = (dofs[k], dofs[dofs.len() / 2 + k]);
+        let du = u[j] - u[i];
+        if low.is_empty() { du } else { du + (low[j] - low[i]) }
+    })
+}
+
+pub(super) fn assemble_precise_forces(
+    input: &SolverInput3D, dofs: &DofNumbering, u: &[f64], low: &[f64], f: &mut [f64], left_hand: bool,
+) {
+    assemble_corotational_3d_impl_with_magnitude(
+        input, dofs, u, low, f, &mut |_, _, _, _| {}, left_hand,
+        ThermalFactors { force: 1.0, tangent: 1.0 }, |_, _| {},
+    );
 }
 
 fn assemble_corotational_3d_impl_with_magnitude(
     input: &SolverInput3D,
     dof_num: &DofNumbering,
     u_full: &[f64],
+    low: &[f64],
     f_int: &mut [f64],
     scatter: &mut impl FnMut(usize, usize, f64, f64),
     left_hand: bool,
@@ -2113,7 +2133,7 @@ fn assemble_corotational_3d_impl_with_magnitude(
         if elem.elem_type == "truss" || elem.elem_type == "cable" {
             assemble_truss_corotational_3d(
                 dof_num, elem, node_i, node_j, e, sec.a, thermal,
-                u_full, f_int, scatter,
+                u_full, low, f_int, scatter,
             );
         } else {
             let l = {
@@ -2134,7 +2154,7 @@ fn assemble_corotational_3d_impl_with_magnitude(
             if let Some(axes) = assemble_frame_corotational_3d(
                 dof_num, elem, node_i, node_j,
                 e, sec.a, sec.iy, sec.iz, sec.j, g, phi_y, phi_z, thermal,
-                u_full, f_int, scatter, left_hand,
+                u_full, low, f_int, scatter, left_hand,
             ) {
                 record_frame(elem.id, axes);
             }
@@ -2157,6 +2177,7 @@ fn assemble_truss_corotational_3d(
     a: f64,
     thermal: ThermalFactors,
     u_full: &[f64],
+    low: &[f64],
     f_int: &mut [f64],
     scatter: &mut impl FnMut(usize, usize, f64, f64),
 ) {
@@ -2179,11 +2200,12 @@ fn assemble_truss_corotational_3d(
     let u_yj = u_full[truss_dofs[4]];
     let u_zj = u_full[truss_dofs[5]];
 
-    let dx_n = dx0 + u_xj - u_xi;
-    let dy_n = dy0 + u_yj - u_yi;
-    let dz_n = dz0 + u_zj - u_zi;
+    let du = chord_increment(u_full, low, &truss_dofs);
+    let dx_n = if low.is_empty() { dx0 + u_xj - u_xi } else { dx0 + du[0] };
+    let dy_n = if low.is_empty() { dy0 + u_yj - u_yi } else { dy0 + du[1] };
+    let dz_n = if low.is_empty() { dz0 + u_zj - u_zi } else { dz0 + du[2] };
     let l_n = (dx_n * dx_n + dy_n * dy_n + dz_n * dz_n).sqrt();
-    let elong = elongation(&[dx0, dy0, dz0], &[u_xj - u_xi, u_yj - u_yi, u_zj - u_zi], l0, l_n);
+    let elong = elongation(&[dx0, dy0, dz0], &du, l0, l_n);
 
     if l_n < 1e-15 {
         return;
@@ -2242,6 +2264,7 @@ fn assemble_frame_corotational_3d(
     phi_z: f64,
     thermal: ThermalFactors,
     u_full: &[f64],
+    low: &[f64],
     f_int: &mut [f64],
     scatter: &mut impl FnMut(usize, usize, f64, f64),
     left_hand: bool,
@@ -2264,11 +2287,12 @@ fn assemble_frame_corotational_3d(
     // coordinates) put a residual floor above the convergence tolerance and
     // the solve never converged (found by the metamorphic rotation check:
     // the same building translated 400 m failed).
-    let dx_n = dx0 + (u_elem[6] - u_elem[0]);
-    let dy_n = dy0 + (u_elem[7] - u_elem[1]);
-    let dz_n = dz0 + (u_elem[8] - u_elem[2]);
+    let du = chord_increment(u_full, low, &elem_dofs);
+    let dx_n = dx0 + du[0];
+    let dy_n = dy0 + du[1];
+    let dz_n = dz0 + du[2];
     let l_n = (dx_n * dx_n + dy_n * dy_n + dz_n * dz_n).sqrt();
-    let elong = elongation(&[dx0, dy0, dz0], &[u_elem[6] - u_elem[0], u_elem[7] - u_elem[1], u_elem[8] - u_elem[2]], l0, l_n);
+    let elong = elongation(&[dx0, dy0, dz0], &du, l0, l_n);
 
     if l_n < 1e-15 {
         return None;
@@ -2292,7 +2316,7 @@ fn assemble_frame_corotational_3d(
     let ((ex_n, ey_n, ez_n), theta_i_nat, theta_j_nat, _) = natural_rotations_3d(
         (&ex_0, &ey_0, &ez_0),
         [u_elem[3], u_elem[4], u_elem[5]], [u_elem[9], u_elem[10], u_elem[11]],
-        [0, 1, 2].map(|k| (u_elem[6 + k] - u_elem[k]) / l0),
+        [0, 1, 2].map(|k| du[k] / l0),
     );
 
     // Natural deformations (rigid body removed)
@@ -2737,6 +2761,19 @@ fn build_final_results_3d(
     pre_solve_diags: Vec<StructuredDiagnostic>,
     its: &[assembly::InclinedTransformData],
 ) -> Result<AnalysisResults3D, String> {
+    build_precise_results_3d(input, dof_num, u_full, &[], left_hand, cs, pre_solve_diags, its)
+}
+
+fn build_precise_results_3d(
+    input: &SolverInput3D,
+    dof_num: &DofNumbering,
+    u_full: &[f64],
+    low: &[f64],
+    left_hand: bool,
+    cs: &Option<FreeConstraintSystem>,
+    pre_solve_diags: Vec<StructuredDiagnostic>,
+    its: &[assembly::InclinedTransformData],
+) -> Result<AnalysisResults3D, String> {
     let f_applied = assembly::assemble_load_vector_3d_dense(input, &external_loads_3d(input), dof_num, its);
     // Reverse the inclined-support rotation to get TRUE global displacements
     // — see the 2D build_final_results for the full rationale.
@@ -2747,11 +2784,11 @@ fn build_final_results_3d(
 
     let displacements = super::linear::build_displacements_3d(dof_num, &u_geom);
 
-    let physical = super::reaction_recovery::PhysicalForces::corotational_3d(input, dof_num, &u_geom, left_hand, its);
+    let physical = super::reaction_recovery::PhysicalForces::corotational_3d(input, dof_num, &u_geom, low, left_hand, its);
     let recovered = super::reaction_recovery::RecoveredForces::from_physical(&physical, &f_applied, dof_num, cs.as_ref());
     let reactions = recovered.reactions_3d(dof_num, &crate::solver::reaction_recovery::GlobalDisplacements::from_global(&u_geom), its)?;
     let constraint_forces = recovered.constraint_forces;
-    let mut element_forces = compute_corotational_forces_3d(input, dof_num, &u_geom, left_hand);
+    let mut element_forces = compute_precise_forces_3d(input, dof_num, &u_geom, low, left_hand);
     element_forces.sort_by_key(|ef| ef.element_id);
 
     Ok(AnalysisResults3D {
@@ -2790,10 +2827,21 @@ fn subtract_thermal_force(f_local: &mut [f64; 12], thermal: f64) {
 /// reported end moments qL²/12 short and end shears qL/2 short, with no load
 /// on the diagram, while the displacements were right. The fixed-end part is
 /// the linear solver's own, at zero displacement.
+#[cfg(test)]
 fn compute_corotational_forces_3d(
     input: &SolverInput3D,
     dof_num: &DofNumbering,
     u_full: &[f64],
+    left_hand: bool,
+) -> Vec<ElementForces3D> {
+    compute_precise_forces_3d(input, dof_num, u_full, &[], left_hand)
+}
+
+fn compute_precise_forces_3d(
+    input: &SolverInput3D,
+    dof_num: &DofNumbering,
+    u_full: &[f64],
+    low: &[f64],
     left_hand: bool,
 ) -> Vec<ElementForces3D> {
     let zero = vec![0.0; dof_num.n_total];
@@ -2827,7 +2875,7 @@ fn compute_corotational_forces_3d(
     let nodes: std::collections::HashMap<_, _> = crate::ordered::values(&input.nodes)
         .map(|n| (n.id, n))
         .collect();
-    elastic_corotational_forces_3d(input, dof_num, u_full, left_hand)
+    elastic_precise_forces_3d(input, dof_num, u_full, low, left_hand)
         .into_iter()
         .map(|el| match fixed_end.get(&el.element_id) {
             Some(fe) => {
@@ -2929,6 +2977,16 @@ fn elastic_corotational_forces_3d(
     u_full: &[f64],
     left_hand: bool,
 ) -> Vec<ElementForces3D> {
+    elastic_precise_forces_3d(input, dof_num, u_full, &[], left_hand)
+}
+
+fn elastic_precise_forces_3d(
+    input: &SolverInput3D,
+    dof_num: &DofNumbering,
+    u_full: &[f64],
+    low: &[f64],
+    left_hand: bool,
+) -> Vec<ElementForces3D> {
     let mut forces = Vec::new();
 
     let node_by_id: std::collections::HashMap<usize, &SolverNode3D> =
@@ -2962,11 +3020,20 @@ fn elastic_corotational_forces_3d(
                 dof_num.global_dof(elem.node_j, i).map(|d| u_full[d]).unwrap_or(0.0)
             }).collect();
 
-            let dx_n = dx0 + uj[0] - ui[0];
-            let dy_n = dy0 + uj[1] - ui[1];
-            let dz_n = dz0 + uj[2] - ui[2];
+            let du = if low.is_empty() {
+                [uj[0] - ui[0], uj[1] - ui[1], uj[2] - ui[2]]
+            } else {
+                // A truss can connect a frame node to a translation-only node.
+                [0, 1, 2].map(|k| {
+                    let part = |node| dof_num.global_dof(node, k).map_or(0.0, |d| low[d]);
+                    (uj[k] - ui[k]) + (part(elem.node_j) - part(elem.node_i))
+                })
+            };
+            let dx_n = if low.is_empty() { dx0 + uj[0] - ui[0] } else { dx0 + du[0] };
+            let dy_n = if low.is_empty() { dy0 + uj[1] - ui[1] } else { dy0 + du[1] };
+            let dz_n = if low.is_empty() { dz0 + uj[2] - ui[2] } else { dz0 + du[2] };
             let l_n = (dx_n * dx_n + dy_n * dy_n + dz_n * dz_n).sqrt();
-            let elong = elongation(&[dx0, dy0, dz0], &[uj[0] - ui[0], uj[1] - ui[1], uj[2] - ui[2]], l0, l_n);
+            let elong = elongation(&[dx0, dy0, dz0], &du, l0, l_n);
             let n_axial = e * sec.a / l0 * elong - thermal;
 
             forces.push(ElementForces3D {
@@ -3013,11 +3080,12 @@ fn elastic_corotational_forces_3d(
         // coordinates) put a residual floor above the convergence tolerance and
         // the solve never converged (found by the metamorphic rotation check:
         // the same building translated 400 m failed).
-        let dx_n = dx0 + (u_elem_12[6] - u_elem_12[0]);
-        let dy_n = dy0 + (u_elem_12[7] - u_elem_12[1]);
-        let dz_n = dz0 + (u_elem_12[8] - u_elem_12[2]);
+        let du = chord_increment(u_full, low, &elem_dofs);
+        let dx_n = dx0 + du[0];
+        let dy_n = dy0 + du[1];
+        let dz_n = dz0 + du[2];
         let l_n = (dx_n * dx_n + dy_n * dy_n + dz_n * dz_n).sqrt();
-        let elong = elongation(&[dx0, dy0, dz0], &[u_elem_12[6] - u_elem_12[0], u_elem_12[7] - u_elem_12[1], u_elem_12[8] - u_elem_12[2]], l0, l_n);
+        let elong = elongation(&[dx0, dy0, dz0], &du, l0, l_n);
 
         if l_n < 1e-15 {
             continue;
@@ -3036,7 +3104,7 @@ fn elastic_corotational_forces_3d(
         let (_, ti, tj, _) = natural_rotations_3d(
             (&ex_0, &ey_0, &ez_0),
             [u_elem_12[3], u_elem_12[4], u_elem_12[5]], [u_elem_12[9], u_elem_12[10], u_elem_12[11]],
-            [0, 1, 2].map(|k| (u_elem_12[6 + k] - u_elem_12[k]) / l0),
+            [0, 1, 2].map(|k| du[k] / l0),
         );
         let d_nat = [
             0.0, 0.0, 0.0,
@@ -3829,7 +3897,7 @@ mod r10_tests {
         let at = |u: &[f64], tangent: f64| {
             let (mut f, mut k) = (vec![0.0; n], vec![0.0; n * n]);
             assemble_corotational_3d_impl_with_magnitude(
-                &input, &dofs, u, &mut f, &mut |i, j, v, _| k[i * n + j] += v, false,
+                &input, &dofs, u, &[], &mut f, &mut |i, j, v, _| k[i * n + j] += v, false,
                 ThermalFactors { force: 1.0, tangent }, |_, _| {},
             );
             (f, k)
